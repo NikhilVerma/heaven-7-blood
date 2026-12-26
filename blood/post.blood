@@ -1,0 +1,584 @@
+/// The 2D stage: fades, glow, blurs, text, sprites and particles.
+///
+/// A picture has two planes. Colour goes in the 32-bit one. Sprites and text add light to the
+/// 8-bit one, and a glow layer later turns that light into colour.
+namespace h7.post
+
+@derive(Copy)
+struct Box { cx: i32, cy: i32, hw: i32, hh: i32 }
+
+@inline fn byte(p: u32, i: u64) -> i32 { ((p >> (i * 8).to_u32()) & 255).to_i32() }
+@inline fn s16(x: i32) -> i32 { h7.num.s16(x) }
+
+/// A layer's rectangle on the picture, in 16.16 pixels.
+fn place(w: h7.world.World, o: u64, into: u64) -> Box {
+    let k = w.f(into, 0x30)
+    Box {
+        cx: h7.num.fist((w.f(o, 0x28) + w.f(into, 0x34)) * k), cy: h7.num.fist((-w.f(o, 0x2c) + w.f(into, 0x38)) * k)
+        hw: h7.num.fist(w.f(o, 0x34) * k), hh: h7.num.fist(w.f(o, 0x38) * k)
+    }
+}
+
+/// The rectangle in whole pixels: left, top, width, height. A width of 0 means it is off the picture.
+@overflow(wrap)
+fn clip(w: h7.world.World, b: Box, into: u64) -> [u64; 4] {
+    let x0 = std.num.max((b.cx - b.hw) >> 16, 0)
+    let y0 = std.num.max((b.cy - b.hh) >> 16, 0)
+    let x1 = std.num.min((b.cx + b.hw) >> 16, w.i(into, 0x18))
+    let y1 = std.num.min((b.cy + b.hh) >> 16, w.i(into, 0x1c))
+    if x1 <= x0 || y1 <= y0 { return [0, 0, 0, 0] }
+    [x0.to_u64(), y0.to_u64(), (x1 - x0).to_u64(), (y1 - y0).to_u64()]
+}
+
+pub fn target(w: h7.world.World, o: u64) -> h7.sprite.Target {
+    h7.sprite.Target { width: w.u(o, 0x18), height: w.u(o, 0x1c), row: (w.u(o, 0x20) / 4).to_u64() }
+}
+
+/// Type 0xc: a rectangle of one colour. Its fourth channel is how much of the picture stays.
+@overflow(wrap)
+pub fn rect(mut w: h7.world.World, o: u64, into: u64) needs { std.tasks.Tasks } {
+    let r = clip(w, place(w, o, into), into)
+    if r[2] == 0 { return }
+    let c = w.words(o, 0x78)
+    let keep = c[3]
+    if keep >= 0xfe { return }
+    let row = (w.u(into, 0x20) / 4).to_u64()
+    let i = w.u(into, 0x24).to_u64()
+    let d = std.mem.take(mut w.px32[i])
+    if w.hq {
+        h7.sharp.fade(mut d.view_of_mut(), row, r, [c[0], c[1], c[2], c[3]])
+        w.px32[i] = move d
+        return
+    }
+    let solid = (c[0] & 255).to_u32() | ((c[1] & 255).to_u32() << 8) | ((c[2] & 255).to_u32() << 16)
+    for y in r[1]..r[1] + r[3] {
+        for x in r[0]..r[0] + r[2] {
+            let at = y * row + x
+            if keep <= 1 { d[at] = solid } else {
+                let q: u32 = 0
+                for k in 0u64..4 {
+                    let v = std.num.min(((c[k] * (keep ^ 255)) & 0xffff) + byte(d[at], k) * keep, 0xffff) >> 8
+                    q |= v.to_u32() << (k * 8).to_u32()
+                }
+                d[at] = q
+            }
+        }
+    }
+    w.px32[i] = move d
+}
+
+@inline fn pack(v: [i32; 4]) -> u32 {
+    let q: u32 = 0
+    for k in 0u64..4 { q |= h7.num.satu8(s16(v[k])).to_u32() << (k * 8).to_u32() }
+    q
+}
+
+/// Type 0xe: turns the light plane into colour, then clears it.
+@overflow(wrap)
+pub fn glow(mut w: h7.world.World, o: u64, into: u64) needs { std.tasks.Tasks } {
+    let from = w.words(o, 0x34)
+    let to = w.words(o, 0x3c)
+    let power = w.i(o, 0x4c)
+    let step: [i32; 4] = [0; 4]
+    let m: [i32; 4] = [0; 4]
+    for k in 0..4 {
+        step[k] = s16(to[k] - from[k])
+        m[k] = s16(from[k] << 7)
+    }
+    let add: Vec<u32> = Vec.filled<u32>(256, 0)
+    let mul: Vec<[i32; 4]> = Vec.filled<[i32; 4]>(256, [0; 4])
+    if power > 0x10 {
+        for i in 0..256 {
+            for k in 0..4 {
+                mul[i][k] = s16(h7.num.mulhw(m[k], s16((i << 5).to_i32())) + 0x200)
+                m[k] = s16(m[k] + step[k])
+            }
+        }
+    } else {
+        let i: u64 = 0
+        let skip = w.i(o, 0x44)
+        for _j in 0..std.num.max(skip, 0) {
+            if i == 256 { break }
+            for k in 0..4 { m[k] = s16(m[k] + step[k]) }
+            i += 1
+        }
+        let n = 0x80 - w.i(o, 0x48) - i.to_i32()
+        if n > 0 && i < 256 {
+            let rise = 0x8000 / n
+            let t: i32 = 0
+            for _j in 0..n {
+                let e = power
+                let a = t
+                let b = t
+                while true {
+                    let odd = (e & 1) != 0
+                    e = e >> 1
+                    if odd { a = s16(h7.num.mulhw(a, b) * 2) }
+                    if e == 0 { break }
+                    b = s16(h7.num.mulhw(b, b) * 2)
+                }
+                let q: [i32; 4] = [0; 4]
+                for k in 0..4 {
+                    q[k] = h7.num.mulhw(m[k], a) >> 6
+                    m[k] = s16(m[k] + step[k])
+                }
+                if i < 256 { add[i] = pack(q) }
+                i += 1
+                t = s16(t + rise)
+            }
+        }
+        while i < 256 {
+            let q: [i32; 4] = [0; 4]
+            for k in 0..4 {
+                q[k] = m[k] >> 7
+                m[k] = s16(m[k] + step[k])
+            }
+            add[i] = pack(q)
+            i += 1
+        }
+    }
+    let ci = w.u(into, 0x24).to_u64()
+    let li = w.u(into, 0x28).to_u64()
+    let d = std.mem.take(mut w.px32[ci])
+    let l = std.mem.take(mut w.px8[li])
+    let row = (w.u(into, 0x20) / 4).to_u64()
+    let wd = (w.u(into, 0x18) / 4 * 4).to_u64()
+    if w.hq {
+        h7.sharp.light(mut d.view_of_mut(), mut l.view_of_mut(), row, wd, w.u(into, 0x1c).to_u64(), power > 0x10, add, mul)
+        w.px32[ci] = move d
+        w.px8[li] = move l
+        return
+    }
+    for y in 0..w.u(into, 0x1c).to_u64() {
+        let lit = false
+        for x in 0..wd {
+            let at = y * row + x
+            // The original skips groups of 4 dark pixels, which matters when level 0 has a colour.
+            if (x & 3) == 0 { lit = l[at] != 0 || l[at + 1] != 0 || l[at + 2] != 0 || l[at + 3] != 0 }
+            if !lit { continue }
+            let p = l[at].to_u64()
+            l[at] = 0
+            let q: u32 = 0
+            for k in 0u64..4 {
+                let c = byte(d[at], k)
+                let v = if power > 0x10 { h7.num.satu8(h7.num.mulhw(c << 7, mul[p][k])) } else { std.num.min(c + byte(add[p], k), 255) }
+                q |= v.to_u32() << (k * 8).to_u32()
+            }
+            d[at] = q
+        }
+    }
+    w.px32[ci] = move d
+    w.px8[li] = move l
+}
+
+/// Type 0xf: a 3x3 blur of part of the picture. The centre weighs `k`.
+@overflow(wrap)
+pub fn soften(mut w: h7.world.World, o: u64, into: u64) {
+    let r = clip(w, place(w, o, into), into)
+    let n = r[2] / 2 * 2
+    if n == 0 { return }
+    let k = w.i(o, 0x78)
+    let m = 0x10000 / (k + 9)
+    let row = (w.u(into, 0x20) / 4).to_u64()
+    let i = w.u(into, 0x24).to_u64()
+    let d = std.mem.take(mut w.px32[i])
+    let base = r[1] * row + r[0]
+    let up: Vec<[i32; 4]> = Vec.filled<[i32; 4]>(n, [0; 4])
+    for x in 0..n {
+        let l = d[base + (if x == 0 { 0 } else { x - 1 })]
+        for c in 0u64..4 { up[x][c] = byte(l, c) + byte(d[base + x], c) + byte(d[base + x + 1], c) }
+    }
+    let mid = up.clone()
+    let lo = up.clone()
+    for y in 0..r[3] {
+        let at = base + y * row
+        let nx = if y + 1 == r[3] { at } else { at + row }
+        for x in 0..n {
+            // The left edge reads the pixel outside the box. The right edge repeats its last pixel.
+            let l = if nx + x == 0 { 0 } else { d[nx + x - 1] }
+            let e = d[nx + (if x + 1 == n && n > 2 { x } else { x + 1 })]
+            for c in 0u64..4 { lo[x][c] = byte(l, c) + byte(d[nx + x], c) + byte(e, c) }
+        }
+        if y + 1 == r[3] {
+            bottom(mut d, at, n, k, m, up, mid)
+            break
+        }
+        for x in 0..n {
+            let q: [i32; 4] = [0; 4]
+            for c in 0u64..4 { q[c] = (s16(byte(d[at + x], c) * k + up[x][c] + mid[x][c] + lo[x][c]) * m) >> 16 }
+            d[at + x] = pack(q)
+        }
+        let t = move up
+        up = move mid
+        mid = move lo
+        lo = move t
+    }
+    w.px32[i] = move d
+}
+
+/// The last row of [[soften]]. It has no row below, so it reads itself while it is being written.
+/// The running sum takes away pixels that are already blurred, 2 at a time, as the original does.
+@overflow(wrap)
+fn bottom(mut d: [u32], at: u64, n: u64, k: i32, m: i32, up: [[i32; 4]], mid: [[i32; 4]]) {
+    let sum: [i32; 4] = [0; 4]
+    let before = if at == 0 { 0 } else { d[at - 1] }
+    for c in 0u64..4 { sum[c] = byte(before, c) + byte(d[at], c) }
+    for j in 0..n / 2 {
+        let x = j * 2
+        let p = at + x
+        let left = if p == 0 { 0 } else { d[p - 1] }
+        let end = d[p + (if x + 2 == n && n > 2 { 1 } else { 2 })]
+        let a: [i32; 4] = [0; 4]
+        let b: [i32; 4] = [0; 4]
+        for c in 0u64..4 {
+            sum[c] = s16(sum[c] + byte(d[p + 1], c))
+            a[c] = (s16(byte(d[p], c) * k + up[x][c] + mid[x][c] + sum[c]) * m) >> 16
+            sum[c] = s16(sum[c] - byte(left, c) + byte(end, c))
+            b[c] = (s16(byte(d[p + 1], c) * k + up[x + 1][c] + mid[x + 1][c] + sum[c]) * m) >> 16
+            sum[c] = s16(sum[c] - byte(d[p], c))
+        }
+        d[p] = pack(a)
+        d[p + 1] = pack(b)
+    }
+}
+
+/// Type 0x37: mixes in a colour through a noise picture. It opens and then closes.
+@overflow(wrap)
+pub fn noise(mut w: h7.world.World, o: u64, into: u64) needs { std.tasks.Tasks } {
+    let c = w.words(o, 0x3c)
+    let e = w.i(o, 0x34)
+    let flip: i32 = 0x7f
+    if e >= 0x100 {
+        e = 0x1ff - e
+        flip = 0
+    }
+    let level = ((e - 0x80) & 255).to_i8().to_i32()
+    let ci = w.u(into, 0x24).to_u64()
+    let d = std.mem.take(mut w.px32[ci])
+    let s: [u8] = w.px8[w.u(w.u(o, 0x38).to_u64(), 0x28).to_u64()]
+    let n = (w.u(into, 0x18) * w.u(into, 0x1c) / 4 * 4).to_u64()
+    if w.hq {
+        h7.sharp.dissolve(mut d.view_of_mut(), s, n, [c[0], c[1], c[2], c[3]], flip, level)
+        w.px32[ci] = move d
+        return
+    }
+    for i in 0..n {
+        let v = h7.num.sats8((s[i].to_i32() ^ flip).to_i8().to_i32() + level)
+        if v < 0 { v = 0 }
+        let q: u32 = 0
+        for k in 0u64..4 {
+            let a = std.num.min(((v * c[k]) & 0xffff) >> 7, 255)
+            let b = (byte(d[i], k) * (v ^ 0x7f)) >> 7
+            q |= std.num.min(a + b, 255).to_u32() << (k * 8).to_u32()
+        }
+        d[i] = q
+    }
+    w.px32[ci] = move d
+}
+
+/// Type 0x2e: a line of text, centred.
+pub fn text(mut w: h7.world.World, o: u64, into: u64) {
+    let shown = w.i(o, 0x3c)
+    if shown <= 1 { return }
+    let color: [i32; 4] = [0, std.num.min(shown, 255), 0, std.num.min(shown, 255)]
+    let size = w.f(o, 0x34)
+    let gap = w.f(o, 0x38)
+    let half = w.f(into, 0x2c)
+    let full = w.f(into, 0x30)
+    let wide: f32 = 0.0
+    let at: u64 = 0x44
+    while w.u(o, at) != 0 {
+        wide = wide + (w.i(w.u(o, at).to_u64(), 0x18).to_f32() * size) * half
+        at += 4
+        if w.u(o, at) != 0 { wide = wide + gap * half }
+    }
+    let first = w.u(o, 0x44).to_u64()
+    let x = h7.num.fist((w.f(o, 0x28) + w.f(into, 0x34)) * full - wide)
+    let tall = ((w.i(first, 0x1c).to_f32() * size) * half) * w.fc(0x429eda)
+    let hh = h7.num.fist(tall)
+    let y = h7.num.fist((-w.f(o, 0x2c) + w.f(into, 0x38)) * full - tall * w.fc(0x429ed6))
+    let li = w.u(into, 0x28).to_u64()
+    let l = std.mem.take(mut w.px8[li])
+    let t = target(w, into)
+    at = 0x44
+    while w.u(o, at) != 0 {
+        let g = w.u(o, at).to_u64()
+        at += 4
+        let e = (w.i(g, 0x18).to_f32() * size) * half
+        let cx = h7.num.fist(x.to_f32() + e)
+        let hw = h7.num.fist(e * w.fc(0x429eda))
+        if w.u(g, 0x28) != 0 {
+            // Three sizes of each letter are stored. Small text uses the small ones.
+            let n = (hh >> 16).to_i16().to_i32()
+            let q = if n >= 15 { g } else if n >= 5 { g + 1 } else { g + 2 }
+            h7.sprite.draw(w, q, 2, mut l, t, [cx, y, hw, hh], color, 0.0)
+        }
+        x = h7.num.fist((gap * full + e) + cx.to_f32())
+    }
+    w.px8[li] = move l
+}
+
+/// Type 5: one sprite.
+pub fn sprite(mut w: h7.world.World, o: u64, into: u64) {
+    let b = place(w, o, into)
+    let li = w.u(into, 0x28).to_u64()
+    let l = std.mem.take(mut w.px8[li])
+    let s = w.u(o, 0x58).to_u64()
+    h7.sprite.draw(w, s, w.u(o, 0x4c), mut l, target(w, into), [b.cx, b.cy, b.hw, b.hh], w.words(o, 0x50), w.f(o, 0x5c))
+    w.px8[li] = move l
+}
+
+// ---- particles ----
+
+/// Draws the glow sprites of every emitter in a finished 3D scene.
+@overflow(wrap)
+pub fn particles(mut w: h7.world.World, v: h7.view.View, into: u64, fov: f32) {
+    if v.emitters.len() == 0 { return }
+    let li = w.u(into, 0x28).to_u64()
+    let l = std.mem.take(mut w.px8[li])
+    let t = target(w, into)
+    let x0 = (t.width << 15).to_f32()
+    let y0 = (t.height << 15).to_f32()
+    let k = (x0.to_f64() / fov.to_f64().tan()).to_f32()
+    for n in 0..v.emitters.len() {
+        let o = v.emitters[v.emitters.len() - 1 - n].to_u64()
+        let m = w.m3(o, 0x1c)
+        let pos = w.v3(o, 0x40)
+        let pi = w.u(o, 0xbc).to_u64()
+        let dust = w.links[o].kind == 0x35
+        let count = w.u(o, 0xb8).to_u64()
+        let r = w.f(o, 0xc8)
+        let blow: f32 = 0.0
+        let drift: f32 = 0.0
+        if dust {
+            count = std.num.min(count, 0x400)
+            let a = w.i(o, 0xd8).to_f32() * h7.num.f(0x37800000)
+            blow = a * w.f(o, 0xd0)
+            drift = a * w.f(o, 0xd4)
+        }
+        let size = w.f(o, 0xa8)
+        let color = w.words(o, 0xac)
+        let look = w.u(o, 0xb4).to_u64()
+        let thick = w.f(o, 0xc4)
+        for i in 0..count {
+            let p: [f32; 3] = [0.0; 3]
+            if dust {
+                // Dust falls through its box and comes back in at the other side.
+                let y = drift * w.points[pi][i * 4 + 3] + (w.points[pi][i * 4 + 1] + blow)
+                while h7.num.neg_bit(y) { y = y + 1.0 }
+                while h7.num.ibits(y) >= 0x3f800000 { y = y - 1.0 }
+                w.points[pi][i * 4 + 1] = y
+                p = h7.mat.apply([w.points[pi][i * 4] * r, y * w.f(o, 0xcc), w.points[pi][i * 4 + 2] * r], m)
+            } else {
+                p = h7.mat.scale(h7.mat.apply([w.points[pi][i * 3], w.points[pi][i * 3 + 1], w.points[pi][i * 3 + 2]], m), r)
+            }
+            let d = h7.mat.sub(h7.mat.add(p, pos), v.eye)
+            let q = v.turn
+            let z = (d[0] * q[2] + d[1] * q[5]) + d[2] * q[8]
+            let y = (d[0] * q[1] + d[1] * q[4]) + d[2] * q[7]
+            let x = (d[0] * q[0] + d[1] * q[3]) + d[2] * q[6]
+            let e = k / z
+            if h7.num.neg_bit(e) { continue }
+            let s = h7.num.fist(size * e)
+            let left = color[3] - h7.num.fist(thick * z)
+            if left <= 0 { continue }
+            let g = if s > 0x200000 { look } else if s > 0x100000 { look + 1 } else if s > 0x80000 { look + 2 } else { look + 3 }
+            h7.sprite.draw(w, g, 0, mut l, t, [h7.num.fist(x * e + x0), h7.num.fist(y * e + y0), s, s], [color[0], color[1], color[2], left], 0.0)
+        }
+    }
+    w.px8[li] = move l
+}
+
+/// Lets the dust fall for a frame that is not drawn, so the next drawn one is the same as if it was.
+pub fn settle(mut w: h7.world.World, o: u64) {
+    if w.links[o].kind != 0x35 { return }
+    let pi = w.u(o, 0xbc).to_u64()
+    let a = w.i(o, 0xd8).to_f32() * h7.num.f(0x37800000)
+    let blow = a * w.f(o, 0xd0)
+    let drift = a * w.f(o, 0xd4)
+    for i in 0..std.num.min(w.u(o, 0xb8).to_u64(), 0x400) {
+        let y = drift * w.points[pi][i * 4 + 3] + (w.points[pi][i * 4 + 1] + blow)
+        if w.hq { y = y - y.floor() } else {
+            while h7.num.neg_bit(y) { y = y + 1.0 }
+            while h7.num.ibits(y) >= 0x3f800000 { y = y - 1.0 }
+        }
+        w.points[pi][i * 4 + 1] = y
+    }
+}
+
+// ---- zoom blur ----
+
+/// Weights for each step away from the centre: this pixel, the one diagonally in, and two beside it.
+@overflow(wrap)
+pub fn weights(w: h7.world.World) -> Vec<[i32; 4]> {
+    let t: Vec<[i32; 4]> = []
+    let esi: i32 = 0
+    for y in 0..w.screen_h.to_i32() {
+        for x in 0..w.screen_w.to_i32() {
+            let a: i32 = 0
+            let n = x * x + y * y
+            if n != 0 {
+                // Each step rounds to 24 bits, the square root too.
+                let k = h7.num.f(0x433504f3) / n.to_f64().sqrt().to_f32()
+                a = h7.num.fist(x.to_f32() * k)
+                let b = h7.num.fist(y.to_f32() * k)
+                if b > a {
+                    a = std.num.min(a, 0x7f)
+                    if b < 0x7f { b = 0 }
+                } else {
+                    b = std.num.min(b, 0x7f)
+                    if a < 0x7f { a = 0 }
+                }
+                a = a & 0x7f
+                esi = b & 0x7f
+            }
+            let e = 0x80 - esi
+            let p = std.num.min(e * a * 2, 0x7fff)
+            let q = std.num.min((0x80 - a) * e * 2, 0x7fff)
+            t.push([0x7fff, s16(esi << 8), p, q])
+            esi = e
+        }
+    }
+    t
+}
+
+struct Zoom { near: i32, far: i32, cx: i64, cy: i64, gain: i32 }
+
+fn zoom(w: h7.world.World, o: u64, into: u64) -> Zoom {
+    let a = w.f(o, 0x38) * 65536.0
+    let keep = w.f(o, 0x34)
+    let near = h7.num.fist(keep * a) >> 2
+    let far = h7.num.fist((1.0 - keep) * a) >> 2
+    let b = place(w, o, into)
+    let rest = 0x8000 - near * 2
+    if rest <= 0 { rest = 1 }
+    let cx = std.num.clamp((b.cx >> 16).to_i64(), 1, w.i(into, 0x18).to_i64() - 1)
+    let cy = std.num.clamp((b.cy >> 16).to_i64(), 1, w.i(into, 0x1c).to_i64() - 1)
+    Zoom { near: s16(near), far: s16(far), cx, cy, gain: s16(((far << 6) - 0x20) / rest) }
+}
+
+fn scaled(t: [i32; 4], z: Zoom) -> [i32; 4] {
+    [s16(h7.num.mulhw(t[0], z.far) * 2), s16(h7.num.mulhw(t[1], z.near) * 2), s16(h7.num.mulhw(t[2], z.near) * 2), s16(h7.num.mulhw(t[3], z.near) * 2)]
+}
+
+/// Type 8: smears the colour plane outwards from a point.
+@overflow(wrap)
+pub fn zoom_color(mut w: h7.world.World, o: u64, into: u64) {
+    if w.zoom.len() == 0 { w.zoom = weights(w) }
+    let z = zoom(w, o, into)
+    let row = (w.u(into, 0x20) / 4).to_i64()
+    let i = w.u(into, 0x24).to_u64()
+    let d = std.mem.take(mut w.px32[i])
+    let at = (z.cy - 1) * row + z.cx - 1
+    let q: [i32; 4] = [0; 4]
+    for k in 0u64..4 {
+        let s = byte(d[at.to_u64()], k) + byte(d[(at + 1).to_u64()], k) + byte(d[(at + row).to_u64()], k) + byte(d[(at + row + 1).to_u64()], k)
+        let v = ((s * z.gain) & 0xffff) >> 7
+        if h7.num.mulhw(s, z.gain) > 0 { v = v | 0x1ff }
+        q[k] = v
+    }
+    let c = pack(q)
+    for p in [at, at + 1, at + row, at + row + 1] { d[p.to_u64()] = c }
+    let wd = w.i(into, 0x18).to_i64()
+    let hd = w.i(into, 0x1c).to_i64()
+    quarter32(w, mut d, z, at, 1, row, z.cx, z.cy)
+    quarter32(w, mut d, z, at + 1, -1, row, wd - z.cx, z.cy)
+    quarter32(w, mut d, z, at + 1 + row, -1, -row, wd - z.cx, hd - z.cy)
+    quarter32(w, mut d, z, at + row, 1, -row, z.cx, hd - z.cy)
+    w.px32[i] = move d
+}
+
+/// One quarter of the picture. `ax` and `ay` point back to the centre.
+fn quarter32(w: h7.world.World, mut d: [u32], z: Zoom, from: i64, ax: i64, ay: i64, nx: i64, ny: i64) {
+    let at = from
+    for n in 0..std.num.min(nx, ny) {
+        // Along the row, then down the column. The very first pixel is already done.
+        let skip: i64 = if n == 0 { 1 } else { 0 }
+        line32(w, mut d, z, at - skip * ax, ax, ay, n, n + skip, nx - n - skip)
+        line32(w, mut d, z, at - ay, ay, ax, n, n + 1, ny - 1 - n)
+        at -= ax + ay
+    }
+}
+
+@overflow(wrap)
+fn line32(w: h7.world.World, mut d: [u32], z: Zoom, from: i64, a: i64, b: i64, row: i64, col: i64, n: i64) {
+    if n <= 0 { return }
+    let p = from
+    let m1 = pick(d, p + a)
+    let m2 = pick(d, p + a * 2)
+    let t = (row * w.screen_w.to_i64() + col).to_u64()
+    for _i in 0..n {
+        let k = scaled(w.zoom[t], z)
+        t += 1
+        let c = d[p.to_u64()]
+        let g = pick(d, p + a + b)
+        let q: [i32; 4] = [0; 4]
+        for i in 0u64..4 {
+            let s = byte(c, i) * k[0] + byte(g, i) * k[1] + (byte(m2, i) * k[2] + byte(m1, i) * k[3]) + 0x2000
+            q[i] = (s.to_u32() >> 14).to_i32()
+        }
+        m2 = m1
+        m1 = pack(q)
+        d[p.to_u64()] = m1
+        p -= a
+    }
+}
+
+@inline fn pick(d: [u32], p: i64) -> u32 { if p < 0 || p >= d.len().to_i64() { 0 } else { d[p.to_u64()] } }
+@inline fn pick8(d: [u8], p: i64) -> i32 { if p < 0 || p >= d.len().to_i64() { 0 } else { dup(d[p.to_u64()]) } }
+@inline fn dup(b: u8) -> i32 { (b.to_u32() * 0x101).to_i16().to_i32() }
+
+/// Type 0x32: the same smear on the light plane.
+@overflow(wrap)
+pub fn zoom_light(mut w: h7.world.World, o: u64, into: u64) {
+    if w.zoom.len() == 0 { w.zoom = weights(w) }
+    let z = zoom(w, o, into)
+    let row = (w.u(into, 0x20) / 4).to_i64()
+    let i = w.u(into, 0x28).to_u64()
+    let d = std.mem.take(mut w.px8[i])
+    let at = (z.cy - 1) * row + z.cx - 1
+    for x in 0i64..2 {
+        let a = (at + x).to_u64()
+        let b = (at + x + row).to_u64()
+        let s = d[a].to_i8().to_i32() + d[b].to_i8().to_i32()
+        let v = h7.num.sats8(h7.num.sat16((s * z.gain * 2) >> 7)).to_u8()
+        d[a] = v
+        d[b] = v
+    }
+    let wd = w.i(into, 0x18).to_i64()
+    let hd = w.i(into, 0x1c).to_i64()
+    quarter8(w, mut d, z, at, 1, row, z.cx, z.cy)
+    quarter8(w, mut d, z, at + 1, -1, row, wd - z.cx, z.cy)
+    quarter8(w, mut d, z, at + 1 + row, -1, -row, wd - z.cx, hd - z.cy)
+    quarter8(w, mut d, z, at + row, 1, -row, z.cx, hd - z.cy)
+    w.px8[i] = move d
+}
+
+fn quarter8(w: h7.world.World, mut d: [u8], z: Zoom, from: i64, ax: i64, ay: i64, nx: i64, ny: i64) {
+    let at = from
+    for n in 0..std.num.min(nx, ny) {
+        let skip: i64 = if n == 0 { 1 } else { 0 }
+        line8(w, mut d, z, at - skip * ax, ax, ay, n, n + skip, nx - n - skip)
+        line8(w, mut d, z, at - ay, ay, ax, n, n + 1, ny - 1 - n)
+        at -= ax + ay
+    }
+}
+
+@overflow(wrap)
+fn line8(w: h7.world.World, mut d: [u8], z: Zoom, from: i64, a: i64, b: i64, row: i64, col: i64, n: i64) {
+    if n <= 0 { return }
+    let p = from
+    let m1 = pick8(d, p + a)
+    let m2 = pick8(d, p + a * 2)
+    let t = (row * w.screen_w.to_i64() + col).to_u64()
+    for _i in 0..n {
+        let k = scaled(w.zoom[t], z)
+        t += 1
+        let s = dup(d[p.to_u64()]) * k[0] + pick8(d, p + a + b) * k[1] + (m2 * k[2] + m1 * k[3]) + 0x2000
+        let v = h7.num.sats8(h7.num.sat16(s >> 14) >> 8).to_u8()
+        m2 = m1
+        m1 = dup(v)
+        d[p.to_u64()] = v
+        p -= a
+    }
+}

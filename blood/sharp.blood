@@ -1,0 +1,674 @@
+/// The 2D stage for high resolutions. Same effects as [[h7.post]], but their size follows the picture.
+///
+/// The original blurs by a fixed number of pixels, so on a big picture its glow shrinks to nothing.
+/// Here every distance is measured in pixels of a 640-wide picture and scaled up.
+namespace h7.sharp
+
+const BASE_WIDTH: f32 = 640.0
+const BAND: u64 = 16
+
+@inline fn scale(w: h7.world.World) -> f32 { w.screen_w.to_f32() / BASE_WIDTH }
+@inline fn chan(p: u32, i: u64) -> f32 { ((p >> (i * 8).to_u32()) & 255).to_f32() }
+@inline fn clampf(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }
+fn power(a: f32, b: f32) -> f32 { if a <= 0.0 { 0.0 } else { (a.to_f64().ln() * b.to_f64()).exp().to_f32() } }
+
+/// A layer's rectangle in pixels: centre and half size.
+fn place(w: h7.world.World, o: u64, into: u64) -> [f32; 4] {
+    let k = w.f(into, 0x30) / 65536.0
+    [(w.f(o, 0x28) + w.f(into, 0x34)) * k, (w.f(into, 0x38) - w.f(o, 0x2c)) * k, w.f(o, 0x34) * k, w.f(o, 0x38) * k]
+}
+
+/// First and last pixel of a span, cut to the picture.
+fn cut(centre: f32, half: f32, limit: u64) -> [u64; 2] {
+    let top = limit.to_f32()
+    [clampf((centre - half).ceil(), 0.0, top).to_u64(), clampf((centre + half).ceil(), 0.0, top).to_u64()]
+}
+
+fn stride(w: h7.world.World, into: u64) -> u64 { (w.u(into, 0x20) / 4).to_u64() }
+
+// ---- sprites ----
+
+/// A sprite waiting to be drawn: object, rectangle in pixels, strength from 0 to 1.
+@derive(Copy)
+struct Dot { id: u64, r: [f32; 4], gain: f32, edge: f32, half: f32 }
+
+/// Weights of a cubic curve through 4 neighbours. It has no corners, so big pixels do not show.
+@inline fn cubic(f: f32) -> [f32; 4] {
+    let g = 1.0 - f
+    let a = g * g * g / 6.0
+    let d = f * f * f / 6.0
+    let b = (4.0 - 6.0 * f * f + 3.0 * f * f * f) / 6.0
+    [a, b, 1.0 - a - b - d, d]
+}
+
+/// Draws all sprites, in bands so that threads can share the work.
+fn dots(w: h7.world.World, list: [Dot], mut d: [u8], t: h7.sprite.Target) needs { std.tasks.Tasks } {
+    if list.len() == 0 { return }
+    std.tasks.par_for_chunks_mut(mut d, t.row * BAND, |k: u64, mut c: [u8]| -> () {
+        let top = k * BAND
+        if top < t.height.to_u64() {
+            let end = std.num.min(top + BAND, t.height.to_u64())
+            for q in list { dot(w, q, mut c, top, end, t) }
+        }
+    })
+}
+
+fn dot(w: h7.world.World, q: Dot, mut d: [u8], top: u64, end: u64, t: h7.sprite.Target) {
+    let ys = cut(q.r[1], q.r[3], t.height.to_u64())
+    let y0 = std.num.max(ys[0], top)
+    let y1 = std.num.min(ys[1], end)
+    if y0 >= y1 || q.r[2] < 0.3 { return }
+    let xs = cut(q.r[0], q.r[2], t.width.to_u64())
+    if xs[0] >= xs[1] { return }
+    let src = h7.sprite.of(w, q.id)
+    if w.fine[q.id] != 0 { src = h7.sprite.Src { image: w.fine[q.id].to_u64(), off: 0, w: src.w * 8, h: src.h * 8, row: src.w.to_u64() * 8 } }
+    let sx = src.w.to_f32() / (q.r[2] * 2.0)
+    let sy = src.h.to_f32() / (q.r[3] * 2.0)
+    // One blended row of the source, with room at both ends.
+    let line: Vec<f32> = Vec.filled<f32>(src.w.to_u64() + 8, 0.0)
+    for y in y0..y1 {
+        let v = (y.to_f32() - (q.r[1] - q.r[3])) * sy - q.half
+        row(w, src, v, mut line)
+        let at = (y - top) * t.row
+        for x in xs[0]..xs[1] {
+            let e = finish(across(line, (x.to_f32() - (q.r[0] - q.r[2])) * sx - q.half), q.edge) * q.gain
+            let o = d[at + x].to_i8().to_f32() + e
+            d[at + x] = clampf(o + 0.5, 0.0, 127.0).to_u8()
+        }
+    }
+}
+
+fn row(w: h7.world.World, src: h7.sprite.Src, v: f32, mut line: [f32]) {
+    let s: [u8] = w.px8[src.image]
+    let j = v.floor()
+    let k = cubic(v - j)
+    for x in 0..line.len() { line[x] = 0.0 }
+    for i in 0u64..4 {
+        let y = j.to_i64() + i.to_i64() - 1
+        if y < 0 || y >= src.h.to_i64() { continue }
+        let at = src.off + y.to_u64() * src.row
+        for x in 0..src.w.to_u64() { line[x + 3] = line[x + 3] + s[at + x].to_i8().to_f32() * k[i] }
+    }
+}
+
+@inline fn across(line: [f32], u: f32) -> f32 {
+    let i = u.floor()
+    let k = cubic(u - i)
+    let a = (i.to_i64() + 2).to_u64()
+    if a + 3 >= line.len() { return 0.0 }
+    line[a] * k[0] + line[a + 1] * k[1] + line[a + 2] * k[2] + line[a + 3] * k[3]
+}
+
+/// Pulls a soft edge back to a sharp one. `edge` 1 leaves it as it is.
+@inline fn finish(v: f32, edge: f32) -> f32 { if edge <= 1.0 { v } else { clampf((v - 63.5) * edge + 63.5, 0.0, 127.0) } }
+
+/// How much to sharpen a picture that is drawn `m` times its own size.
+fn crisp(m: f32) -> f32 { clampf(m * 0.7, 1.0, 5.0) }
+
+pub fn text(mut w: h7.world.World, o: u64, into: u64) needs { std.tasks.Tasks } {
+    let shown = w.i(o, 0x3c)
+    if shown <= 1 { return }
+    // Strokes in the original peak a little below full strength.
+    let gain = std.num.min(shown, 255).to_f32() / 255.0 * 0.95
+    let size = w.f(o, 0x34)
+    let gap = w.f(o, 0x38)
+    let half = w.f(into, 0x2c) / 65536.0
+    let full = half * 2.0
+    let wide: f32 = 0.0
+    let at: u64 = 0x44
+    while w.u(o, at) != 0 {
+        wide = wide + w.i(w.u(o, at).to_u64(), 0x18).to_f32() * size * half
+        at += 4
+        if w.u(o, at) != 0 { wide = wide + gap * half }
+    }
+    let first = w.u(o, 0x44).to_u64()
+    let x = (w.f(o, 0x28) + w.f(into, 0x34)) * full - wide
+    let hh = w.i(first, 0x1c).to_f32() * size * half * w.fc(0x429eda)
+    let y = (w.f(into, 0x38) - w.f(o, 0x2c)) * full - hh * w.fc(0x429ed6)
+    let list: Vec<Dot> = []
+    at = 0x44
+    while w.u(o, at) != 0 {
+        let g = w.u(o, at).to_u64()
+        at += 4
+        let wd = w.i(g, 0x18).to_f32()
+        let e = wd * size * half
+        let hw = e * w.fc(0x429eda)
+        if w.u(g, 0x28) != 0 {
+            // Same three stored sizes as the original. Only tiny text uses the small ones.
+            let q = if hh >= 15.0 { g } else if hh >= 5.0 { g + 1 } else { g + 2 }
+            if w.fine[g] != 0 {
+                // The edge fades over about 1.3 screen pixels at any size.
+                list.push(Dot { id: g, r: [x + e, y, hw, hh], gain, edge: clampf(hh * 2.0 / 48.0 * 1.2, 1.0, 20.0), half: 0.0 })
+            } else { list.push(Dot { id: q, r: [x + e, y, hw, hh], gain, edge: 1.0, half: 0.0 }) }
+        }
+        x = x + e + e + gap * full
+    }
+    let i = w.u(into, 0x28).to_u64()
+    let l = std.mem.take(mut w.px8[i])
+    dots(w, list, mut l.view_of_mut(), h7.post.target(w, into))
+    w.px8[i] = move l
+}
+
+pub fn sprite(mut w: h7.world.World, o: u64, into: u64) needs { std.tasks.Tasks } {
+    let r = place(w, o, into)
+    let s = w.u(o, 0x58).to_u64()
+    let mode = w.u(o, 0x4c)
+    let color = std.num.clamp(w.words(o, 0x50)[3], 0, 255)
+    let gain = color.to_f32() / 255.0
+    let t = h7.post.target(w, into)
+    let i = w.u(into, 0x28).to_u64()
+    let l = std.mem.take(mut w.px8[i])
+    if mode == 1 { turned(w, s, mut l.view_of_mut(), t, r, gain, w.f(o, 0x5c)) } else if mode == 3 {
+        plain(w, s, mut l.view_of_mut(), t, r, gain)
+    } else {
+        let m = r[3] * 2.0 / std.num.max(w.i(s, 0x1c), 1).to_f32()
+        dots(w, [Dot { id: s, r, gain, edge: if mode == 2 { crisp(m) } else { 1.0 }, half: if mode == 0 { 0.5 } else { 0.0 } }], mut l.view_of_mut(), t)
+    }
+    w.px8[i] = move l
+}
+
+/// The walking figure. Its picture is only 44 pixels wide, so it is first redrawn 8 times larger.
+fn turned(w: h7.world.World, s: u64, mut d: [u8], t: h7.sprite.Target, r: [f32; 4], gain: f32, angle: f32) needs { std.tasks.Tasks } {
+    if r[2] < 0.5 || r[3] < 0.5 { return }
+    let up: f32 = 8.0
+    let sw = w.i(s, 0x18).to_f32()
+    let sh = w.i(s, 0x1c).to_f32()
+    let wd = (sw * up).to_u32() + 2
+    let hd = (sh * up).to_u32() + 2
+    let big: Vec<u8> = Vec.filled<u8>((wd * hd).to_u64(), 0)
+    let bt = h7.sprite.Target { width: wd - 2, height: hd - 2, row: wd.to_u64() }
+    dots(w, [Dot { id: s, r: [sw * up * 0.5, sh * up * 0.5, sw * up * 0.5, sh * up * 0.5], gain: 1.0, edge: 2.5, half: 0.0 }], mut big.view_of_mut(), bt)
+    let sn = angle.to_f64().sin().to_f32()
+    let cs = angle.to_f64().cos().to_f32()
+    let ex = r[2] * cs.abs() + r[3] * sn.abs()
+    let ey = r[2] * sn.abs() + r[3] * cs.abs()
+    let xs = cut(r[0], ex, t.width.to_u64())
+    let ys = cut(r[1], ey, t.height.to_u64())
+    let du = sw * up / (r[2] * 2.0)
+    let dv = sh * up / (r[3] * 2.0)
+    std.tasks.par_for_chunks_mut(mut d, t.row * BAND, |k: u64, mut c: [u8]| -> () {
+        let top = k * BAND
+        for y in std.num.max(ys[0], top)..std.num.max(std.num.min(ys[1], top + BAND), std.num.max(ys[0], top)) {
+            let py = y.to_f32() - r[1]
+            for x in xs[0]..xs[1] {
+                let px = x.to_f32() - r[0]
+                let u = sw * up * 0.5 + (px * cs * du - py * sn * dv)
+                let v = sh * up * 0.5 + (px * sn * du + py * cs * dv)
+                if u < 0.0 || v < 0.0 || u >= sw * up || v >= sh * up { continue }
+                let iu = u.to_u64()
+                let iv = v.to_u64()
+                let fu = u - iu.to_f32()
+                let fv = v - iv.to_f32()
+                let at = iv * bt.row + iu
+                let a = big[at].to_f32() * (1.0 - fu) + big[at + 1].to_f32() * fu
+                let b = big[at + bt.row].to_f32() * (1.0 - fu) + big[at + bt.row + 1].to_f32() * fu
+                c[(y - top) * t.row + x] = clampf((a * (1.0 - fv) + b * fv) * gain + 0.5, 0.0, 127.0).to_u8()
+            }
+        }
+    })
+}
+
+/// The drifting clouds, already at their final size. Only their height on the screen is between pixels.
+fn plain(w: h7.world.World, o: u64, mut d: [u8], t: h7.sprite.Target, r: [f32; 4], gain: f32) needs { std.tasks.Tasks } {
+    let src = h7.sprite.of(w, o)
+    let s: [u8] = w.px8[src.image]
+    let left = (r[0] - src.w.to_f32() * 0.5).floor().to_i64()
+    let up = r[1] - src.h.to_f32() * 0.5
+    let x0 = std.num.max(left, 0)
+    let x1 = std.num.min(left + src.w.to_i64(), t.width.to_i64())
+    // The original doubles this mode: it keeps 1 bit more than the others.
+    let k = gain * 2.0
+    std.tasks.par_for_chunks_mut(mut d, t.row * BAND, |b: u64, mut c: [u8]| -> () {
+        for j in 0..BAND {
+            let y = b * BAND + j
+            let v = y.to_f32() - up
+            if y >= t.height.to_u64() || v < 0.0 || v >= src.h.to_f32() - 1.0 || x0 >= x1 { continue }
+            let i = v.to_u64()
+            let f = v - i.to_f32()
+            let at = src.off + i * src.row
+            for x in x0.to_u64()..x1.to_u64() {
+                let q = at + (x.to_i64() - left).to_u64()
+                c[j * t.row + x] = clampf((s[q].to_i8().to_f32() * (1.0 - f) + s[q + src.row].to_i8().to_f32() * f) * k + 0.5, 0.0, 127.0).to_u8()
+            }
+        }
+    })
+}
+
+/// Enlarges a stored picture once, at load time: the drifting clouds and faces, and the dissolve.
+pub fn enlarge(w: h7.world.World, o: u64, mut d: [u8], t: h7.sprite.Target) {
+    let hw = t.width.to_f32() * 0.5
+    let hh = t.height.to_f32() * 0.5
+    dot(w, Dot { id: o, r: [hw, hh, hw, hh], gain: 1.0, edge: 1.0, half: 0.0 }, mut d, 0, t.height.to_u64(), t)
+}
+
+/// Letters are stored as hard 48-pixel shapes, so their edges have stairs. This blurs the stairs
+/// away and keeps the result 8 times larger. Its half-way level is the smooth outline.
+pub fn outlines(mut w: h7.world.World) {
+    let g: Vec<[f32; 9]> = []
+    for f in 0u64..8 {
+        let k: [f32; 9] = [0.0; 9]
+        let sum: f32 = 0.0
+        for i in 0u64..9 {
+            let x = i.to_f32() - 4.0 - f.to_f32() * 0.125
+            k[i] = (-(x * x) / 2.4).to_f64().exp().to_f32()
+            sum = sum + k[i]
+        }
+        for i in 0..9 { k[i] = k[i] / sum }
+        g.push(k)
+    }
+    for o in 0..w.used {
+        if w.u(o, 0x1c) != 48 || w.u(o, 0x28) == 0 { continue }
+        let src = h7.sprite.of(w, o)
+        let sw = src.w.to_u64()
+        let wd = sw * 8
+        let tall: Vec<f32> = Vec.filled<f32>(sw * 384, 0.0)
+        let d: Vec<u8> = Vec.filled<u8>(wd * 384 + 8, 0)
+        for y in 0u64..384 {
+            for i in 0u64..9 {
+                if y / 8 + i < 4 || y / 8 + i - 4 >= 48 { continue }
+                let at = src.off + (y / 8 + i - 4) * src.row
+                for x in 0..sw { tall[y * sw + x] = tall[y * sw + x] + w.px8[src.image][at + x].to_f32() * g[y & 7][i] }
+            }
+            for x in 0..wd {
+                let v: f32 = 0.0
+                for i in 0u64..9 {
+                    if x / 8 + i >= 4 && x / 8 + i - 4 < sw { v = v + tall[y * sw + x / 8 + i - 4] * g[x & 7][i] }
+                }
+                d[y * wd + x] = clampf((v - 63.5) * 2.0 + 64.0, 0.0, 127.0).to_u8()
+            }
+        }
+        w.fine[o] = w.px8.len().to_u32()
+        w.px8.push(move d)
+    }
+}
+
+/// Works out where every particle lands, then draws them together.
+@overflow(wrap)
+pub fn particles(mut w: h7.world.World, v: h7.view.View, into: u64) needs { std.tasks.Tasks } {
+    if v.emitters.len() == 0 { return }
+    let t = h7.post.target(w, into)
+    let x0 = t.width.to_f32() * 0.5
+    let y0 = t.height.to_f32() * 0.5
+    let k = (x0.to_f64() / v.fov.to_f64().tan()).to_f32()
+    let list: Vec<Dot> = []
+    for n in 0..v.emitters.len() {
+        let o = v.emitters[v.emitters.len() - 1 - n].to_u64()
+        let m = w.m3(o, 0x1c)
+        let pos = w.v3(o, 0x40)
+        let pi = w.u(o, 0xbc).to_u64()
+        let dust = w.links[o].kind == 0x35
+        let count = w.u(o, 0xb8).to_u64()
+        let r = w.f(o, 0xc8)
+        let blow: f32 = 0.0
+        let drift: f32 = 0.0
+        if dust {
+            count = std.num.min(count, 0x400)
+            let a = w.i(o, 0xd8).to_f32() * h7.num.f(0x37800000)
+            blow = a * w.f(o, 0xd0)
+            drift = a * w.f(o, 0xd4)
+        }
+        let size = w.f(o, 0xa8)
+        let strength = w.words(o, 0xac)[3]
+        let look = w.u(o, 0xb4).to_u64()
+        let thick = w.f(o, 0xc4)
+        for i in 0..count {
+            let p: [f32; 3] = [0.0; 3]
+            if dust {
+                let y = drift * w.points[pi][i * 4 + 3] + (w.points[pi][i * 4 + 1] + blow)
+                y = y - y.floor()
+                w.points[pi][i * 4 + 1] = y
+                p = h7.mat.apply([w.points[pi][i * 4] * r, y * w.f(o, 0xcc), w.points[pi][i * 4 + 2] * r], m)
+            } else {
+                p = h7.mat.scale(h7.mat.apply([w.points[pi][i * 3], w.points[pi][i * 3 + 1], w.points[pi][i * 3 + 2]], m), r)
+            }
+            let d = h7.mat.sub(h7.mat.add(p, pos), v.eye)
+            let q = v.turn
+            let z = d[0] * q[2] + d[1] * q[5] + d[2] * q[8]
+            if z <= 0.0 { continue }
+            let y = d[0] * q[1] + d[1] * q[4] + d[2] * q[7]
+            let x = d[0] * q[0] + d[1] * q[3] + d[2] * q[6]
+            let e = k / z
+            let s = size * e
+            let left = strength.to_f32() - thick * z
+            if left <= 0.0 || s < 0.3 { continue }
+            let g = if s > 32.0 { look } else if s > 16.0 { look + 1 } else if s > 8.0 { look + 2 } else { look + 3 }
+            list.push(Dot { id: g, r: [x * e + x0, y * e + y0, s, s], gain: clampf(left / 255.0, 0.0, 1.0), edge: 1.0, half: 0.5 })
+        }
+    }
+    let i = w.u(into, 0x28).to_u64()
+    let l = std.mem.take(mut w.px8[i])
+    dots(w, list, mut l.view_of_mut(), t)
+    w.px8[i] = move l
+}
+
+// ---- soft blur ----
+
+/// Type 0xf. The blur is worked out at half size, where it is small, and mixed back at full size.
+@overflow(wrap)
+pub fn soften(mut w: h7.world.World, o: u64, into: u64) needs { std.tasks.Tasks } {
+    let r = place(w, o, into)
+    let wd = w.u(into, 0x18).to_u64()
+    let hd = w.u(into, 0x1c).to_u64()
+    let xs = cut(r[0], r[2], wd)
+    let ys = cut(r[1], r[3], hd)
+    if xs[0] >= xs[1] || ys[0] >= ys[1] { return }
+    let st = stride(w, into)
+    let s = scale(w)
+    // Two passes of a flat blur `n` wide spread as far as the original's 3 by 3 one.
+    let n = clampf((12.0 * clampf((0.667 * s * s / 4.0 - 0.3) * 0.5, 0.0, 4.0) + 1.0).sqrt() + 0.5, 1.0, 6.0).to_u64()
+    let i = w.u(into, 0x24).to_u64()
+    let d = std.mem.take(mut w.px32[i])
+    let lw = wd / 2
+    let lh = hd / 2
+    let a = n / 2
+    let b = n - 1 - a
+    let flat: Vec<u64> = Vec.filled<u64>(lw * lh, 0)
+    std.tasks.par_for_chunks_mut(mut flat.view_of_mut(), lw, |y: u64, mut c: [u64]| -> () {
+        let p0 = y * 2 * st
+        let p1 = p0 + st
+        let one: Vec<u64> = Vec.filled<u64>(lw, 0)
+        let two: Vec<u64> = Vec.filled<u64>(lw, 0)
+        for x in 0..lw {
+            one[x] = h7.raster.spread(d[p0 + x * 2]) + h7.raster.spread(d[p0 + x * 2 + 1]) + h7.raster.spread(d[p1 + x * 2]) + h7.raster.spread(d[p1 + x * 2 + 1])
+        }
+        slide(one, mut two, n, a)
+        slide(two, mut c, n, b)
+        for x in 0..lw { c[x] = (c[x] >> 5) & 0x7ff07ff07ff07ff }
+    })
+    let soft: Vec<u64> = Vec.filled<u64>(lw * lh, 0)
+    // Brings the sum back to 16 times a colour value.
+    let back = 128.0 / (n * n * n * n).to_f32()
+    std.tasks.par_for_chunks_mut(mut soft.view_of_mut(), lw * BAND, |k: u64, mut c: [u64]| -> () {
+        let y0 = (k * BAND).to_i64()
+        let rows = c.len() / lw
+        let mid: Vec<u64> = Vec.filled<u64>(lw * (rows + n), 0)
+        for j in 0..rows + n {
+            let y = y0 + j.to_i64() - b.to_i64()
+            for q in 0..n {
+                let at = std.num.clamp(y - a.to_i64() + q.to_i64(), 0, lh.to_i64() - 1).to_u64() * lw
+                for x in 0..lw { mid[j * lw + x] += flat[at + x] }
+            }
+        }
+        for j in 0..rows {
+            for q in 0..n { for x in 0..lw { c[j * lw + x] += mid[(j + q) * lw + x] } }
+            for x in 0..lw {
+                let v = c[j * lw + x]
+                let o: u64 = 0
+                for h in 0u64..4 {
+                    let e = ((v >> (h * 16)) & 0xffff).to_f32() * back + 0.5
+                    o |= std.num.min(e.to_u64(), 4080) << (h * 16)
+                }
+                c[j * lw + x] = o
+            }
+        }
+    })
+    let k = w.i(o, 0x78).to_f32()
+    let mine = k / (k + 9.0)
+    let others = 9.0 / (k + 9.0) / 256.0
+    std.tasks.par_for_chunks_mut(mut d.view_of_mut(), st, |y: u64, mut c: [u32]| -> () {
+        if y >= ys[0] && y < ys[1] {
+            for x in xs[0]..xs[1] {
+                let q = upsample(soft, lw, lh, x, y)
+                let p = c[x]
+                let e = h7.raster.DITHER[(y & 3) * 4 + (x & 3)]
+                let m0 = chan(p, 0) * mine + (q & 0xffff).to_f32() * others + e
+                let m1 = chan(p, 1) * mine + ((q >> 32) & 0xffff).to_f32() * others + e
+                let m2 = chan(p, 2) * mine + ((q >> 16) & 0xffff).to_f32() * others + e
+                c[x] = byte(m0) | (byte(m1) << 8) | (byte(m2) << 16) | (p & 0xff000000)
+            }
+        }
+    })
+    w.px32[i] = move d
+}
+
+@inline fn byte(x: f32) -> u32 { clampf(x, 0.0, 255.0).to_u32() }
+
+/// Sums `n` neighbours, starting `back` pixels to the left. Ends repeat.
+@overflow(wrap)
+fn slide(from: [u64], mut to: [u64], n: u64, back: u64) {
+    let last = from.len() - 1
+    let sum: u64 = 0
+    for q in 0..n { sum += from[std.num.min(if q < back { 0 } else { q - back }, last)] }
+    for x in 0..from.len() {
+        to[x] = sum
+        sum += from[std.num.min(x + n - back, last)] - from[if x < back { 0 } else { x - back }]
+    }
+}
+
+/// A point of the half-size picture for full-size pixel (x, y), times 16.
+@inline @overflow(wrap)
+fn upsample(s: [u64], lw: u64, lh: u64, x: u64, y: u64) -> u64 {
+    let xn = x / 2
+    let yn = y / 2
+    // The near half pixel weighs 3, the one on the other side weighs 1.
+    let xf = if (x & 1) == 0 { if xn == 0 { 0 } else { xn - 1 } } else { std.num.min(xn + 1, lw - 1) }
+    let yf = if (y & 1) == 0 { if yn == 0 { 0 } else { yn - 1 } } else { std.num.min(yn + 1, lh - 1) }
+    s[yn * lw + xn] * 9 + s[yn * lw + xf] * 3 + s[yf * lw + xn] * 3 + s[yf * lw + xf]
+}
+
+// ---- light rays ----
+
+/// `keep` is how much light stays per step along an axis, `slant` the change towards the diagonal.
+/// `loss` is the light the original drops by rounding down, which is what ends its rays.
+struct Rays { keep: f32, slant: f32, loss: f32, total: f32, cx: i64, cy: i64, lw: u64, lh: u64, top: f32 }
+
+/// Smears one half-size channel away from the centre. Each eighth of the picture runs on its own.
+fn smear(c: [f32], z: Rays) -> Vec<f32> needs { std.tasks.Tasks } {
+    let parts = std.tasks.par_map([0u64, 1, 2, 3, 4, 5, 6, 7], |k: u64| -> Vec<f32> { eighth(c, z, k) })
+    let out: Vec<f32> = Vec.filled<f32>(z.lw * z.lh, 0.0)
+    let wide = [across_n(z, 0), across_n(z, 1), across_n(z, 2), across_n(z, 3), across_n(z, 4), across_n(z, 5), across_n(z, 6), across_n(z, 7)]
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), z.lw, |y: u64, mut o: [f32]| -> () {
+        let dy = y.to_i64() - z.cy
+        let ay = dy.abs().to_u64()
+        for x in 0..z.lw {
+            let dx = x.to_i64() - z.cx
+            let ax = dx.abs().to_u64()
+            let side = (if dx < 0 { 1u64 } else { 0 }) | (if dy < 0 { 2 } else { 0 })
+            o[x] = if ax >= ay { parts[side][ax * wide[side] + ay] } else { parts[side | 4][ay * wide[side | 4] + ax] }
+        }
+    })
+    out
+}
+
+/// Length and breadth of one eighth. Bit 0 goes left, bit 1 goes up, bit 2 follows columns.
+fn reach(z: Rays, k: u64) -> [u64; 2] {
+    let nx = (if (k & 1) != 0 { z.cx + 1 } else { z.lw.to_i64() - z.cx }).to_u64()
+    let ny = (if (k & 2) != 0 { z.cy + 1 } else { z.lh.to_i64() - z.cy }).to_u64()
+    if (k & 4) != 0 { [ny, nx] } else { [nx, ny] }
+}
+
+fn across_n(z: Rays, k: u64) -> u64 {
+    let r = reach(z, k)
+    std.num.min(r[0], r[1])
+}
+
+fn eighth(c: [f32], z: Rays, k: u64) -> Vec<f32> {
+    let r = reach(z, k)
+    let n = std.num.min(r[0], r[1])
+    let s: Vec<f32> = Vec.filled<f32>(r[0] * n, 0.0)
+    let sx: i64 = if (k & 1) != 0 { -1 } else { 1 }
+    let sy: i64 = if (k & 2) != 0 { -z.lw.to_i64() } else { z.lw.to_i64() }
+    let far = if (k & 4) != 0 { sy } else { sx }
+    let side = if (k & 4) != 0 { sx } else { sy }
+    let mid = z.cy * z.lw.to_i64() + z.cx
+    s[0] = std.num.min(c[mid.to_u64()] * z.total, z.top)
+    for i in 1..r[0] {
+        let one = 1.0 / i.to_f32()
+        let from = mid + far * i.to_i64()
+        for j in 0..std.num.min(i + 1, n) {
+            // The same ray, one step closer to the centre.
+            let f = j.to_f32() * one
+            let a = s[(i - 1) * n + j]
+            let b = if j == 0 { a } else { s[(i - 1) * n + j - 1] }
+            let keep = z.keep + z.slant * f * f
+            let v = c[(from + side * j.to_i64()).to_u64()] * z.total * (1.0 - keep) + (a + (b - a) * f) * keep - z.loss * (1.0 - keep)
+            s[i * n + j] = if v > z.top { z.top } else if v < 0.0 { 0.0 } else { v }
+        }
+    }
+    s
+}
+
+/// Settings for the smear: for the half-size picture, and [keep, take] for full-size pixels.
+fn rays(w: h7.world.World, o: u64, into: u64, light: bool) -> (Rays, [f32; 2]) {
+    let a = w.f(o, 0x38)
+    // On the light plane a value v counts as 257 v / 256.
+    let k = if light { 1.00390625 } else { 1.0 }
+    let p = clampf(w.f(o, 0x34) * a * k, 0.0, 0.999)
+    let q = (1.0 - w.f(o, 0x34)) * a * k
+    let top: f32 = if light { 127.0 } else { 255.0 }
+    let loss = if light { 0.5 / (1.0 - p) } else { 0.0 }
+    let total = q / (1.0 - p)
+    let s = scale(w)
+    // The original's step is the square root of 2 long in every direction.
+    let half = power(p, 1.41421356 / s)
+    let full = power(p, 0.813 / s)
+    let r = place(w, o, into)
+    let lw = w.u(into, 0x18).to_u64() / 2
+    let lh = w.u(into, 0x1c).to_u64() / 2
+    (Rays {
+        keep: half, slant: power(p, 2.0 / s) - half, loss, total, lw, lh, top
+        cx: clampf(r[0] * 0.5, 1.0, lw.to_f32() - 2.0).to_i64(), cy: clampf(r[1] * 0.5, 1.0, lh.to_f32() - 2.0).to_i64()
+    }, [full, total * (1.0 - full)])
+}
+
+@inline fn upsample1(s: [f32], lw: u64, lh: u64, x: u64, y: u64) -> f32 {
+    let xn = x / 2
+    let yn = y / 2
+    let xf = if (x & 1) == 0 { if xn == 0 { 0 } else { xn - 1 } } else { std.num.min(xn + 1, lw - 1) }
+    let yf = if (y & 1) == 0 { if yn == 0 { 0 } else { yn - 1 } } else { std.num.min(yn + 1, lh - 1) }
+    (s[yn * lw + xn] * 9.0 + s[yn * lw + xf] * 3.0 + s[yf * lw + xn] * 3.0 + s[yf * lw + xf]) * 0.0625
+}
+
+/// Type 0x32: light rays from the light plane.
+pub fn zoom_light(mut w: h7.world.World, o: u64, into: u64) needs { std.tasks.Tasks } {
+    let q = rays(w, o, into, true)
+    let z = q.0
+    let k = q.1
+    let st = stride(w, into)
+    let i = w.u(into, 0x28).to_u64()
+    let d = std.mem.take(mut w.px8[i])
+    let c: Vec<f32> = Vec.filled<f32>(z.lw * z.lh, 0.0)
+    std.tasks.par_for_chunks_mut(mut c.view_of_mut(), z.lw, |y: u64, mut e: [f32]| -> () {
+        for x in 0..z.lw {
+            let p = y * 2 * st + x * 2
+            e[x] = (d[p].to_i32() + d[p + 1].to_i32() + d[p + st].to_i32() + d[p + st + 1].to_i32()).to_f32() * 0.25
+        }
+    })
+    let s = smear(c, z)
+    std.tasks.par_for_chunks_mut(mut d.view_of_mut(), st, |y: u64, mut e: [u8]| -> () {
+        if y < z.lh * 2 {
+            for x in 0..z.lw * 2 {
+                let v = e[x].to_f32() * k[1] + upsample1(s, z.lw, z.lh, x, y) * k[0]
+                e[x] = clampf(v + h7.raster.DITHER[(y & 3) * 4 + (x & 3)], 0.0, 127.0).to_u8()
+            }
+        }
+    })
+    w.px8[i] = move d
+}
+
+/// Type 8: the same rays from the colours.
+pub fn zoom_color(mut w: h7.world.World, o: u64, into: u64) needs { std.tasks.Tasks } {
+    let q = rays(w, o, into, false)
+    let z = q.0
+    let k = q.1
+    let st = stride(w, into)
+    let i = w.u(into, 0x24).to_u64()
+    let d = std.mem.take(mut w.px32[i])
+    let s: Vec<Vec<f32>> = []
+    for h in 0u64..3 {
+        let c: Vec<f32> = Vec.filled<f32>(z.lw * z.lh, 0.0)
+        std.tasks.par_for_chunks_mut(mut c.view_of_mut(), z.lw, |y: u64, mut e: [f32]| -> () {
+            for x in 0..z.lw {
+                let p = y * 2 * st + x * 2
+                e[x] = (chan(d[p], h) + chan(d[p + 1], h) + chan(d[p + st], h) + chan(d[p + st + 1], h)) * 0.25
+            }
+        })
+        s.push(smear(c, z))
+    }
+    std.tasks.par_for_chunks_mut(mut d.view_of_mut(), st, |y: u64, mut e: [u32]| -> () {
+        if y < z.lh * 2 {
+            for x in 0..z.lw * 2 {
+                let o: u32 = e[x] & 0xff000000
+                for h in 0u64..3 {
+                    let v = chan(e[x], h) * k[1] + upsample1(s[h], z.lw, z.lh, x, y) * k[0]
+                    o |= byte(v + h7.raster.DITHER[(y & 3) * 4 + (x & 3)]) << (h * 8).to_u32()
+                }
+                e[x] = o
+            }
+        }
+    })
+    w.px32[i] = move d
+}
+
+// ---- fades and light, the same sums as the original in threads ----
+
+pub fn fade(mut d: [u32], row: u64, r: [u64; 4], c: [i32; 4]) needs { std.tasks.Tasks } {
+    let keep = std.num.max(c[3], 0).to_f32() / 256.0
+    if c[3] <= 1 { keep = 0.0 }
+    let put: [f32; 3] = [0.0; 3]
+    for k in 0..3 { put[k] = (c[k] & 255).to_f32() * (if c[3] <= 1 { 1.0 } else { (c[3] ^ 255).to_f32() / 256.0 }) }
+    std.tasks.par_for_chunks_mut(mut d, row, |y: u64, mut e: [u32]| -> () {
+        if y >= r[1] && y < r[1] + r[3] {
+            for x in r[0]..r[0] + r[2] {
+                let p = e[x]
+                let t = h7.raster.DITHER[(y & 3) * 4 + (x & 3)]
+                e[x] = byte(chan(p, 0) * keep + put[0] + t) | (byte(chan(p, 1) * keep + put[1] + t) << 8) | (byte(chan(p, 2) * keep + put[2] + t) << 16)
+            }
+        }
+    })
+}
+
+/// Adds two colours, each channel stopping at 255.
+@inline @overflow(wrap)
+fn plus(a: u32, b: u32) -> u32 {
+    let x = (a & 0xff00ff) + (b & 0xff00ff)
+    let y = ((a >> 8) & 0xff00ff) + ((b >> 8) & 0xff00ff)
+    let u = x | ((x >> 8) & 0x10001) * 255
+    let v = y | ((y >> 8) & 0x10001) * 255
+    (u & 0xff00ff) | ((v & 0xff00ff) << 8)
+}
+
+@overflow(wrap)
+pub fn light(mut d: [u32], mut l: [u8], row: u64, wd: u64, hd: u64, times: bool, add: [u32], mul: [[i32; 4]]) needs { std.tasks.Tasks } {
+    let from: [u8] = l
+    std.tasks.par_for_chunks_mut(mut d, row * 8, |k: u64, mut e: [u32]| -> () {
+        for j in 0u64..8 {
+            let y = k * 8 + j
+            if y >= hd { break }
+            let a = y * row
+            for x in 0..wd {
+                let p = from[a + x].to_u64()
+                if p == 0 { continue }
+                let q = e[j * row + x]
+                if times {
+                    let o: u32 = 0
+                    for h in 0u64..4 {
+                        let c = ((q >> (h * 8).to_u32()) & 255).to_i32()
+                        o |= h7.num.satu8(h7.num.mulhw(c << 7, mul[p][h])).to_u32() << (h * 8).to_u32()
+                    }
+                    e[j * row + x] = o
+                } else { e[j * row + x] = plus(q, add[p]) }
+            }
+        }
+    })
+    std.tasks.par_for_chunks_mut(mut l, row * 32, |_k: u64, mut e: [u8]| -> () { for x in 0..e.len() { e[x] = 0 } })
+}
+
+@overflow(wrap)
+pub fn dissolve(mut d: [u32], s: [u8], n: u64, c: [i32; 4], flip: i32, level: i32) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut d, 0x8000, |k: u64, mut e: [u32]| -> () {
+        for x in 0..e.len() {
+            let i = k * 0x8000 + x
+            if i >= n { break }
+            let v = h7.num.sats8((s[i].to_i32() ^ flip).to_i8().to_i32() + level)
+            if v < 0 { v = 0 }
+            let q: u32 = 0
+            for h in 0u64..4 {
+                let a = std.num.min(((v * c[h]) & 0xffff) >> 7, 255)
+                let b = (((e[x] >> (h * 8).to_u32()) & 255).to_i32() * (v ^ 0x7f)) >> 7
+                q |= std.num.min(a + b, 255).to_u32() << (h * 8).to_u32()
+            }
+            e[x] = q
+        }
+    })
+}

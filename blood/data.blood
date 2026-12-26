@@ -1,0 +1,7 @@
+/// The original demo's data section, read at run time from the user's own copy.
+/// `tools/extract.py` cuts it out of the unpacked program.
+namespace h7.data
+
+pub fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(path)?
+}

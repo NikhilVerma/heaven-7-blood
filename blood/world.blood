@@ -1,0 +1,489 @@
+/// Everything the demo keeps between frames: the scene objects, their animation tracks and all bitmaps.
+///
+/// Objects keep the original's layout, 128 words each, because the script writes to raw word slots.
+/// A word that was a pointer in the original holds an index here, and 0 means none.
+namespace h7.world
+
+pub const NIL: u32 = 0xffffffff
+pub const BASE: u64 = 0x410000
+pub const CODE: u32 = 0x40695a
+const TYPES: u64 = 0x42994f - 0x410000
+const DESCS: u64 = 0x42993c - 0x410000
+const TRACKS: u64 = 0x429cd0 - 0x410000
+
+/// Links between objects. `w` in [[World]] holds the rest of each object.
+@derive(Copy)
+pub struct Link {
+    kind: u32 = 0
+    active: bool = false
+    flags: u32 = 0
+    next: u32 = 0xffffffff
+    child: u32 = 0xffffffff
+    parent: u32 = 0xffffffff
+    track: u32 = 0xffffffff
+    run: u32 = 0
+}
+
+/// An animated value. `k` is laid out like one key: time, values, then easing.
+@derive(Copy)
+pub struct Track {
+    kind: u32 = 0
+    nfile: u64 = 0
+    ncomp: u64 = 0
+    obj: u64 = 0
+    slot: u64 = 0
+    end: i32 = 0
+    start: u64 = 0
+    cur: u64 = 0
+    has_cur: bool = false
+    next: u32 = 0xffffffff
+    k: [u32; 16] = [0; 16]
+    c: [f32; 16] = [0.0; 16]
+}
+
+pub struct World {
+    data: Vec<u8>
+    ip: u64
+    width: u64
+    height: u64
+    links: Vec<Link>
+    w: Vec<u32>
+    used: u64
+    tracks: Vec<Track>
+    keys: Vec<u32>
+    px32: Vec<Vec<u32>>
+    px8: Vec<Vec<u8>>
+    /// First byte of the current frame inside `px8`, for sprites with several frames.
+    off8: Vec<u32>
+    regs: [u32; 8]
+    cur: u32
+    root: u32
+    timeline: u32
+    glyphs: u64
+    rng: u32
+    mask_bit: u32
+    id_bits: u32
+    layers: u32
+    /// Normals of the sphere clusters, 3 floats for each point.
+    points: Vec<Vec<f32>>
+    screen_w: u64
+    screen_h: u64
+    /// Off gives the original's exact pixels. On gives the smooth high-resolution path.
+    hq: bool
+    /// For the 4K path: the 8-bit image with a smooth outline of each letter. 0 means none.
+    fine: Vec<u32>
+    /// Object whose texture steps are kept in `seen`, for the comparison tool.
+    watch: u64
+    seen: Vec<Vec<u32>>
+    /// Values left by the last constant track. A track that opens with a hold key starts from them.
+    carry: [u32; 16]
+    /// With `probe` on, each 3D scene adds its grid corners to `probes`, for the comparison tool.
+    probe: bool
+    probes: Vec<u32>
+    scenes: u64
+    /// Weights of the zoom blur, 4 for each pixel. Made on first use.
+    zoom: Vec<[i32; 4]>
+    /// Off skips all drawing, for tests that only need motion.
+    paint: bool
+    /// Time spent in each kind of layer, in ns: 3D views, their setup, particles, sprites, blur, text, colour rays, light rays, the rest.
+    cost: [u64; 9]
+    /// The layer now being drawn.
+    caller: u32
+    /// With `peel` on, both planes are kept in `log` after every layer.
+    peel: bool
+    log: Vec<u32>
+    /// With `solo` on, each 3D scene is drawn over the next picture from `before`.
+    solo: bool
+    before: Vec<u32>
+}
+
+pub fn World.new(data: Vec<u8>, width: u64, height: u64) -> World {
+    World {
+        data: data.clone(), ip: 0, width, height
+        links: Vec.filled<Link>(1400, Link {}), w: Vec.filled<u32>(1400 * 128, 0), used: 0
+        tracks: [], keys: []
+        px32: [[]], px8: [[]], off8: Vec.filled<u32>(1400, 0)
+        regs: [0; 8], cur: 0xffffffff, root: 0xffffffff, timeline: 0xffffffff, glyphs: 0
+        rng: 0x3039, mask_bit: 1, id_bits: 0, layers: 0, points: [[]]
+        screen_w: width, screen_h: height, hq: false, fine: Vec.filled<u32>(1400, 0), watch: 0xffffffff, seen: [], carry: [0; 16], probe: false, probes: [], scenes: 0, zoom: [], paint: false, caller: 0, cost: [0; 9], peel: false, log: [], solo: false, before: []
+    }
+}
+
+// ---- object words ----
+
+@inline pub fn World.u(w: World, o: u64, off: u64) -> u32 { w.w[o * 128 + off / 4] }
+@inline pub fn World.i(w: World, o: u64, off: u64) -> i32 { w.w[o * 128 + off / 4].to_i32() }
+@inline pub fn World.f(w: World, o: u64, off: u64) -> f32 { std.f32.from_bits(w.w[o * 128 + off / 4]) }
+@inline pub fn World.setu(mut w: World, o: u64, off: u64, v: u32) { w.w[o * 128 + off / 4] = v }
+@inline pub fn World.seti(mut w: World, o: u64, off: u64, v: i32) { w.w[o * 128 + off / 4] = v.to_u32() }
+@inline pub fn World.setf(mut w: World, o: u64, off: u64, v: f32) { w.w[o * 128 + off / 4] = v.to_bits() }
+
+pub fn World.v3(w: World, o: u64, off: u64) -> [f32; 3] { [w.f(o, off), w.f(o, off + 4), w.f(o, off + 8)] }
+pub fn World.set_v3(mut w: World, o: u64, off: u64, v: [f32; 3]) {
+    for i in 0..3 { w.setf(o, off + i * 4, v[i]) }
+}
+pub fn World.m3(w: World, o: u64, off: u64) -> [f32; 9] {
+    let m: [f32; 9] = [0.0; 9]
+    for i in 0..9 { m[i] = w.f(o, off + i * 4) }
+    m
+}
+pub fn World.set_m3(mut w: World, o: u64, off: u64, m: [f32; 9]) {
+    for i in 0..9 { w.setf(o, off + i * 4, m[i]) }
+}
+
+/// Four 16-bit words, as the original packs a colour: blue, green, red, alpha.
+pub fn World.words(w: World, o: u64, off: u64) -> [i32; 4] {
+    let a = w.u(o, off)
+    let b = w.u(o, off + 4)
+    [a.to_i16().to_i32(), (a >> 16).to_i16().to_i32(), b.to_i16().to_i32(), (b >> 16).to_i16().to_i32()]
+}
+
+// ---- reading the data ----
+
+@inline pub fn World.b(w: World, at: u64) -> u32 { w.data[at].to_u32() }
+@inline pub fn World.h(w: World, at: u64) -> u32 { w.data[at].to_u32() | (w.data[at + 1].to_u32() << 8) }
+@inline pub fn World.d(w: World, at: u64) -> u32 { w.h(at) | (w.h(at + 2) << 16) }
+/// A float constant at an original address.
+@inline pub fn World.fc(w: World, addr: u64) -> f32 { std.f32.from_bits(w.d(addr - 0x410000)) }
+
+pub fn World.byte(mut w: World) -> u32 {
+    let v = w.b(w.ip)
+    w.ip += 1
+    v
+}
+pub fn World.dword(mut w: World) -> u32 {
+    let v = w.d(w.ip)
+    w.ip += 4
+    v
+}
+
+/// A number in 1 or 2 bytes. Bit 0 tells which.
+pub fn World.varint(mut w: World) -> i32 {
+    let b = w.byte()
+    if (b & 1) == 0 { return (b >> 1).to_i32() }
+    let v = w.h(w.ip - 1).to_i16().to_i32() >> 1
+    w.ip += 1
+    v
+}
+
+/// A float in 1, 2 or 3 bytes: a sign, 5 bits of exponent and up to 17 bits of mantissa.
+pub fn World.packed_float(mut w: World) -> u32 {
+    let at = w.ip
+    if (w.b(at) & 1) != 0 {
+        let v = w.h(at)
+        w.ip += 2
+        let e = (v >> 10) + 0xe0
+        return ((((e & 0x100) | ((e & 0x1f) + 0x7a)) << 23) | ((v & 0x3fe) << 13))
+    }
+    w.ip += 1
+    if w.b(at) == 0 { return 0 }
+    let v = w.d(at)
+    w.ip += 2
+    let e = ((v & 0xff0000) >> 18) + 0xe0
+    (((e & 0x100) | ((e & 0x1f) + 0x7a)) << 23) | ((v & 0x3fffe) << 5)
+}
+
+// ---- random numbers ----
+
+@overflow(wrap)
+pub fn World.random(mut w: World) -> u32 {
+    let v = w.rng
+    // The original steps again while the increment overflows, which never happens here.
+    v = v * 0x8088405 + 1
+    w.rng = v
+    v
+}
+
+// ---- types ----
+
+pub fn World.desc(w: World, kind: u32) -> u64 { DESCS + w.h(TYPES + kind.to_u64() * 2).to_u64() }
+
+/// Looks a method up through the type's parents. Gives the original code address, or 0.
+pub fn World.method(w: World, kind: u32, at: u64) -> u32 {
+    let d = w.desc(kind)
+    while true {
+        let v = w.h(d + at)
+        if v != 0 { return if v == 0x4dd9 { 0 } else { 0x40695a + v } }
+        let p = w.desc(w.b(d + 1))
+        if p == d { return 0 }
+        d = p
+    }
+    0
+}
+
+// ---- tracks ----
+
+fn World.push_key(mut w: World, t: u64) {
+    for i in 0..16 { w.keys.push(w.tracks[t].k[i]) }
+    w.tracks[t].end = w.tracks[t].k[0].to_i32()
+}
+
+fn World.parse_value(mut w: World, t: u64) {
+    let kind = w.tracks[t].kind
+    if kind == 1 || kind == 3 {
+        let v = w.varint()
+        w.tracks[t].k[1] = v.to_f32().to_bits()
+    } else if kind >= 4 && kind <= 7 {
+        let n = w.tracks[t].nfile
+        for i in 0..n {
+            let v = w.packed_float()
+            w.tracks[t].k[n - i] = v
+        }
+    } else if kind == 8 {
+        // Seven or eight bits for each channel. A set top bit means the pair's other channel is absent.
+        let lo: u32 = 0
+        let hi: u32 = 0
+        let a = w.byte()
+        if (a & 0x80) != 0 {
+            hi = (a & 0x7f) << 17
+        } else {
+            lo = (a << 17) | w.byte()
+            let b = w.byte()
+            if (b & 0x80) != 0 { hi = (b & 0x7f) << 1 } else { hi = (w.byte() << 16) | (b << 1) }
+        }
+        w.tracks[t].k[1] = (lo & 0xffff).to_f32().to_bits()
+        w.tracks[t].k[2] = (lo >> 16).to_f32().to_bits()
+        w.tracks[t].k[3] = (hi & 0xffff).to_f32().to_bits()
+        w.tracks[t].k[4] = (hi >> 16).to_f32().to_bits()
+    }
+}
+
+fn World.value(w: World, t: u64, i: u64) -> f32 { std.f32.from_bits(w.tracks[t].k[i]) }
+
+/// Writes the track's value to its object.
+fn World.output(mut w: World, t: u64) {
+    let kind = w.tracks[t].kind
+    let o = w.tracks[t].obj
+    let off = w.tracks[t].slot * 4
+    if kind == 1 || kind == 3 {
+        w.seti(o, off, h7.num.fist(w.value(t, 1)))
+    } else if kind == 2 {
+        // Every key flips the object on or off.
+        let n = if w.tracks[t].has_cur { w.tracks[t].cur - w.tracks[t].start } else { 0 }
+        w.links[o].active = (n & 1) == 0
+    } else if kind >= 4 && kind <= 6 {
+        for i in 0..w.tracks[t].ncomp { w.setu(o, off + i * 4, w.tracks[t].k[1 + i]) }
+    } else if kind == 7 {
+        if w.tracks[t].has_cur {
+            let at = w.tracks[t].cur * 16
+            for i in 0..3 { w.tracks[t].k[2 + i] = w.keys[at + 2 + i] }
+        }
+        let r = h7.mat.axis_angle(w.value(t, 1), w.value(t, 2), w.value(t, 3), w.value(t, 4))
+        let m = h7.mat.mul(w.m3(o, off - 36), r)
+        w.set_m3(o, off, m)
+    } else if kind == 8 {
+        let v: [u32; 4] = [0; 4]
+        for i in 0..4 {
+            let x = h7.num.fist16(w.value(t, 1 + i))
+            v[i] = std.num.clamp(x, 0, 255).to_u32()
+        }
+        w.setu(o, off, v[0] | (v[1] << 16))
+        w.setu(o, off + 4, v[2] | (v[3] << 16))
+    }
+}
+
+/// Called as playback passes a key. Rotations add up from key to key.
+fn World.pass_key(mut w: World, t: u64, first: bool, v: [u32; 4]) {
+    if w.tracks[t].kind != 7 { return }
+    let o = w.tracks[t].obj
+    let off = w.tracks[t].slot * 4
+    if first {
+        w.set_m3(o, off, h7.mat.IDENTITY)
+        w.set_m3(o, off - 36, h7.mat.IDENTITY)
+        return
+    }
+    let f = h7.num.f(v[0])
+    let r = h7.mat.axis_angle(f, h7.num.f(v[1]), h7.num.f(v[2]), h7.num.f(v[3]))
+    let m = h7.mat.mul(w.m3(o, off - 36), r)
+    w.set_m3(o, off, m)
+    w.set_m3(o, off - 36, m)
+}
+
+/// Reads one track from the script and ties it to a slot of object `o`.
+@overflow(wrap)
+pub fn World.add_track(mut w: World, o: u64, kind: u32, slot: u32) {
+    let at = TRACKS + kind.to_u64() * 8
+    let t = w.tracks.len()
+    w.tracks.push(Track { kind, nfile: w.b(at).to_u64(), ncomp: w.b(at + 1).to_u64(), obj: o, slot: slot.to_u64(), k: w.carry })
+    if w.b(w.ip) == 0 {
+        // A constant: set it once and drop the track.
+        w.pass_key(t, true, [0; 4])
+        w.ip += 1
+        w.parse_value(t)
+        w.output(t)
+        let k = w.tracks[t].k
+        w.pass_key(t, false, [k[1], k[2], k[3], k[4]])
+        w.tracks.truncate(t)
+        w.carry = k
+        return
+    }
+    w.carry = [0; 16]
+    let start = w.keys.len() / 16
+    w.tracks[t].start = start
+    w.push_key(t)
+    let last: u32 = 0
+    while true {
+        let c = w.byte() - 1
+        last = c
+        let mode = c & 7
+        if mode == 0 { break }
+        if mode == 4 { continue }
+        let dt = (w.varint() << 6).to_u32()
+        w.tracks[t].k[8] = 0
+        w.tracks[t].k[9] = 0
+        w.tracks[t].k[10] = 0
+        w.tracks[t].k[11] = 0xbf800000
+        w.tracks[t].k[12] = 0
+        if (c & 8) != 0 { let v = w.packed_float(); w.tracks[t].k[8] = v }
+        if (c & 0x10) != 0 { let v = w.packed_float(); w.tracks[t].k[9] = v }
+        if mode == 3 {
+            w.tracks[t].k[11] = 0
+            if (c & 0x20) != 0 { let v = w.packed_float(); w.tracks[t].k[10] = v }
+            if (c & 0x40) != 0 { let v = w.packed_float(); w.tracks[t].k[11] = v }
+            if (c & 0x80) != 0 { let v = w.packed_float(); w.tracks[t].k[12] = v }
+        }
+        if mode >= 2 { w.parse_value(t) }
+        if mode >= 5 {
+            let v = w.tracks[t].k[1]
+            w.tracks[t].k[1] = 0
+            w.push_key(t)
+            w.tracks[t].k[1] = v
+        }
+        w.tracks[t].k[0] += dt
+        w.push_key(t)
+    }
+    if (last & 8) != 0 {
+        // A looping track borrows its neighbours from the other end.
+        let n = w.keys.len() / 16
+        let a = w.keys[(start + 1) * 16]
+        let z = w.keys[(n - 1) * 16]
+        let y = w.keys[(n - 2) * 16]
+        for i in 0..16 { w.keys[start * 16 + i] = w.keys[(n - 2) * 16 + i] }
+        w.keys[start * 16] = (a.to_i32() - z.to_i32() + y.to_i32()).to_u32()
+        let b = w.keys[(start + 2) * 16]
+        for i in 0..16 { w.keys.push(w.keys[(start + 2) * 16 + i]) }
+        w.keys[n * 16] = (b.to_i32() + z.to_i32() - a.to_i32()).to_u32()
+    } else {
+        for i in 0..16 { w.keys[start * 16 + i] = w.keys[(start + 1) * 16 + i] }
+        w.tracks[t].k[0] += 1
+        let end = w.tracks[t].end
+        w.push_key(t)
+        w.tracks[t].k[0] = 0x100000
+        w.push_key(t)
+        w.push_key(t)
+        w.tracks[t].end = w.tracks[t].k[0].to_i32()
+        if end < 0 { w.tracks[t].end = end }
+    }
+    // Tracks run in the order the script lists them.
+    if w.links[o].track == NIL { w.links[o].track = t.to_u32() } else {
+        let at2 = w.links[o].track.to_u64()
+        while w.tracks[at2].next != NIL { at2 = w.tracks[at2].next.to_u64() }
+        w.tracks[at2].next = t.to_u32()
+    }
+}
+
+fn tangent(p: f32, c: f32, n: f32, tp: i32, tc: i32, tn: i32, k: [f32; 3], out: bool) -> f32 {
+    // k is tension, continuity and bias.
+    let dp = (tc - tp).to_f32()
+    let dn = (tn - tc).to_f32()
+    let s = if out { -k[1] } else { k[1] }
+    let a = if out { dn } else { dp }
+    let b = if out { dp } else { dn }
+    let r = a / (b + a)
+    let wt = 0.5 + (r - 0.5) * (1.0 - s.abs())
+    let k1 = (1.0 - s) * (1.0 + k[2])
+    let k2 = (1.0 + s) * (k[2] - 1.0)
+    let k3 = wt * (1.0 - k[0])
+    ((c - p) * k1 - (n - c) * k2) * k3
+}
+
+/// Moves a track to `time` and writes its value.
+pub fn World.eval_track(mut w: World, t: u64, now: i32) {
+    let time = if now < 1 { 1 } else { now }
+    if time >= w.tracks[t].end { time = time % w.tracks[t].end }
+    let start = w.tracks[t].start
+    let moved = false
+    if !w.tracks[t].has_cur || time <= w.keys[w.tracks[t].cur * 16].to_i32() {
+        w.tracks[t].cur = start
+        w.tracks[t].has_cur = true
+        moved = true
+    }
+    while moved || time >= w.keys[(w.tracks[t].cur + 1) * 16].to_i32() {
+        moved = false
+        while true {
+            let c = w.tracks[t].cur
+            w.pass_key(t, c == start, [w.keys[c * 16 + 1], w.keys[c * 16 + 2], w.keys[c * 16 + 3], w.keys[c * 16 + 4]])
+            w.tracks[t].cur = c + 1
+            if time < w.keys[(c + 2) * 16].to_i32() { break }
+        }
+        let c = w.tracks[t].cur * 16
+        for i in 0..w.tracks[t].ncomp {
+            let p0 = h7.num.f(w.keys[c - 16 + 1 + i])
+            let p1 = h7.num.f(w.keys[c + 1 + i])
+            let p2 = h7.num.f(w.keys[c + 16 + 1 + i])
+            let p3 = h7.num.f(w.keys[c + 32 + 1 + i])
+            let q0 = w.keys[c - 16].to_i32()
+            let q1 = w.keys[c].to_i32()
+            let q2 = w.keys[c + 16].to_i32()
+            let q3 = w.keys[c + 32].to_i32()
+            let ka: [f32; 3] = [h7.num.f(w.keys[c + 10]), h7.num.f(w.keys[c + 11]), h7.num.f(w.keys[c + 12])]
+            let kb: [f32; 3] = [h7.num.f(w.keys[c + 26]), h7.num.f(w.keys[c + 27]), h7.num.f(w.keys[c + 28])]
+            let t1 = tangent(p0, p1, p2, q0, q1, q2, ka, true)
+            let t2 = tangent(p1, p2, p3, q1, q2, q3, kb, false)
+            let d = p2 - p1
+            w.tracks[t].c[i * 4] = p1
+            w.tracks[t].c[i * 4 + 1] = t1
+            w.tracks[t].c[i * 4 + 2] = (d * 3.0 - (t1 + t1)) - t2
+            w.tracks[t].c[i * 4 + 3] = (t1 - (d + d)) + t2
+        }
+    }
+    if w.tracks[t].ncomp != 0 {
+        let c = w.tracks[t].cur * 16
+        let a = std.num.max(time - w.keys[c].to_i32(), 0)
+        let len = w.keys[c + 16].to_i32() - w.keys[c].to_i32()
+        let x: f32 = if len <= 0 { 1.0 } else { a.to_f32() / len.to_f32() }
+        x = ease(x, h7.num.f(w.keys[c + 9]), h7.num.f(w.keys[c + 24]))
+        for i in 0..w.tracks[t].ncomp {
+            let q = w.tracks[t].c
+            let v = ((q[i * 4 + 3] * x + q[i * 4 + 2]) * x + q[i * 4 + 1]) * x + q[i * 4]
+            // x86 makes negative NaNs. Layers sort by these bits, so the sign matters.
+            w.tracks[t].k[1 + i] = if v != v { 0xffc00000 } else { v.to_bits() }
+        }
+    }
+    w.output(t)
+}
+
+fn ease(u: f32, eout: f32, ein: f32) -> f32 {
+    let sum = ein + eout
+    if sum == 0.0 { return u }
+    let k: f32 = 1.0
+    let a = eout
+    let b = ein
+    if h7.num.ibits(sum) > 0x3f800000 {
+        b = (1.0 / b) * sum
+        a = sum * a
+    } else {
+        k = 1.0 / (2.0 - sum)
+    }
+    if h7.num.ibits(u) < h7.num.ibits(a) { return (u * u) * (k / a) }
+    let v = 1.0 - u
+    if h7.num.ibits(b) < h7.num.ibits(v) { return ((u + u) - a) * k }
+    1.0 - (v * v) * (k / b)
+}
+
+// ---- running objects ----
+
+/// Moves an object's tracks to `time`. Gives whether the object is on.
+pub fn World.animate(mut w: World, o: u64, time: i32) -> bool {
+    let t = w.links[o].track
+    if t != NIL {
+        w.eval_track(t.to_u64(), time)
+        t = w.tracks[t.to_u64()].next
+    }
+    if !w.links[o].active { return false }
+    while t != NIL {
+        w.eval_track(t.to_u64(), time)
+        t = w.tracks[t.to_u64()].next
+    }
+    true
+}

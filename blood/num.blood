@@ -1,0 +1,36 @@
+/// Number helpers that match the x87 and MMX instructions the original leans on.
+/// The original sets the FPU to 24-bit precision, so plain `f32` gives the same results.
+namespace h7.num
+
+/// `fistp dword`: round to nearest even; out of range gives 0x80000000.
+@inline pub fn fist(x: f32) -> i32 { fist64(x.to_f64()) }
+
+@inline pub fn fist64(x: f64) -> i32 {
+    if x >= 2147483647.5 || x < -2147483648.5 || x != x { return -2147483648 }
+    let magic: f64 = 6755399441055744.0
+    ((x + magic) - magic).to_i32()
+}
+
+/// `fistp word`: like [[fist]], but 16 bits; out of range gives 0x8000.
+@inline pub fn fist16(x: f32) -> i32 {
+    let v = fist(x)
+    if v > 32767 || v < -32768 { -32768 } else { v }
+}
+
+@inline pub fn f(bits: u32) -> f32 { std.f32.from_bits(bits) }
+
+/// The original compares floats as integers. It matters for negative values and -0.
+@inline pub fn ibits(x: f32) -> i32 { x.to_bits().to_i32() }
+
+@inline pub fn neg_bit(x: f32) -> bool { (x.to_bits() >> 31) != 0 }
+
+@inline pub fn s16(x: i32) -> i32 { x.to_i16().to_i32() }
+
+/// `pmulhw` on one lane.
+@inline pub fn mulhw(a: i32, b: i32) -> i32 { (a * b) >> 16 }
+
+@inline pub fn sat16(x: i32) -> i32 { if x > 32767 { 32767 } else if x < -32768 { -32768 } else { x } }
+
+@inline pub fn satu8(x: i32) -> i32 { if x > 255 { 255 } else if x < 0 { 0 } else { x } }
+
+@inline pub fn sats8(x: i32) -> i32 { if x > 127 { 127 } else if x < -128 { -128 } else { x } }

@@ -1,0 +1,583 @@
+/// Runs the scene script: makes objects, fonts, sprites and textures.
+namespace h7.load
+
+const SCRIPT: u64 = 0x419029 - 0x410000
+const NIL: u32 = 0xffffffff
+
+/// Allocates the 32-bit image of an object. Word 0x20 keeps the row size in bytes.
+pub fn image32(mut w: h7.world.World, o: u64, width: u32, height: u32) {
+    let row = ((width + 7) & 0xfffffff8) * 4
+    w.setu(o, 0x18, width)
+    w.setu(o, 0x1c, height)
+    if w.u(o, 0x24) != 0 { return }
+    w.setu(o, 0x20, row)
+    w.setu(o, 0x24, w.px32.len().to_u32())
+    w.px32.push(Vec.filled<u32>(((height + 1) * row / 4 + 1).to_u64(), 0))
+}
+
+/// Allocates the 8-bit image of an object. It shares word 0x20 with the 32-bit one.
+pub fn image8(mut w: h7.world.World, o: u64, width: u32, height: u32) {
+    let row = ((width + 7) & 0xfffffff8) * 4
+    w.setu(o, 0x18, width)
+    w.setu(o, 0x1c, height)
+    if w.u(o, 0x28) != 0 { return }
+    w.setu(o, 0x20, row)
+    w.setu(o, 0x28, w.px8.len().to_u32())
+    w.px8.push(Vec.filled<u8>(((height + 1) * row / 4 + 4).to_u64(), 0))
+}
+
+/// Makes an object. With `parse` on, its tracks follow in the script.
+pub fn create(mut w: h7.world.World, kind: u32, parse: bool) -> u64 {
+    w.rng = 0x3039
+    let o = w.used
+    w.used += 1
+    // Parents set up first, then the type itself.
+    let chain: Vec<u64> = []
+    let d = w.desc(kind)
+    while true {
+        chain.push(d)
+        let p = w.desc(w.b(d + 1))
+        if p == d { break }
+        d = p
+    }
+    w.links[o].kind = kind
+    for n in 0..chain.len() {
+        let c = chain[chain.len() - 1 - n]
+        if parse {
+            for i in 0..6 {
+                let t = w.b(c + 7 + i * 2)
+                let slot = w.b(c + 8 + i * 2)
+                if t != 0 { w.add_track(o, t, slot) }
+            }
+        }
+        setup(mut w, o, w.b(c), kind, parse)
+    }
+    o
+}
+
+pub fn finish(mut w: h7.world.World) { w.cur = w.links[w.cur.to_u64()].parent }
+
+fn setup(mut w: h7.world.World, o: u64, level: u32, kind: u32, parse: bool) {
+    let code = w.h(w.desc(level) + 3)
+    if code == 0 { return }
+    let ctor = 0x40695a + code
+    if ctor == 0x409b36 {
+        if !parse { w.links[o].active = true }
+        w.links[o].run = w.method(kind, 5)
+        w.links[o].parent = w.cur
+        if w.cur != NIL {
+            let p = w.cur.to_u64()
+            if w.links[p].child == NIL { w.links[p].child = o.to_u32() } else {
+                let c = w.links[p].child.to_u64()
+                while w.links[c].next != NIL { c = w.links[c].next.to_u64() }
+                w.links[c].next = o.to_u32()
+            }
+        }
+        w.cur = o.to_u32()
+    } else if ctor == 0x4081d1 {
+        w.links[o].flags |= 1
+        w.setu(o, 0x30, w.method(kind, 0x13))
+    } else if ctor == 0x4081e3 {
+        w.links[o].flags |= 0x20
+    } else if ctor == 0x408211 {
+        let sw = w.screen_w.to_u32()
+        let sh = w.screen_h.to_u32()
+        image32(mut w, o, sw, sh)
+        image8(mut w, o, sw, sh)
+        let q = sw.to_f32() * 0.25
+        // Word 0x30 scales screen positions, 0x34 and 0x38 are the centre.
+        w.setf(o, 0x2c, q)
+        w.setf(o, 0x30, q + q)
+        w.setf(o, 0x34, 65536.0)
+        w.setf(o, 0x38, (65536.0 * sh.to_f32()) / sw.to_f32())
+    } else if ctor == 0x408251 {
+        w.timeline = o.to_u32()
+    } else if ctor == 0x408bc1 {
+        w.links[o].flags |= 2
+        if !parse {
+            w.set_m3(o, 0x4c, h7.mat.IDENTITY)
+            w.set_m3(o, 0x70, h7.mat.IDENTITY)
+        }
+    } else if ctor == 0x40b6ca {
+        w.setf(o, 0xf8, 1.0)
+        w.setu(o, 0xe0, 0x4a800000)
+        w.setu(o, 0xe4, 0x4a800000)
+        w.links[o].flags |= 4
+        w.mask_bit = w.mask_bit.rotate_left(1)
+        if w.mask_bit == 1 { w.mask_bit = 2 }
+        w.setu(o, 0xd8, w.mask_bit)
+        w.id_bits += 0x1000
+        w.setu(o, 0x18, w.u(o, 0x18) | (w.id_bits & 0xff000))
+        for i in 0..8 { w.setu(o, 0xa0 + i * 4, w.method(kind, 0x13 + i * 2)) }
+    } else if ctor == 0x4083e1 {
+        w.links[o].flags |= 8
+        w.setu(o, 0xc0, w.method(kind, 0x13))
+    } else if ctor == 0x408b4f {
+        w.links[o].flags |= 0x10
+    } else if ctor == 0x409729 {
+        w.links[o].flags |= 0x40
+        w.setu(o, 0xa0, w.method(kind, 0x13))
+    } else if ctor == 0x406b98 {
+        w.setf(o, 0xf8, -1.0)
+    } else if ctor == 0x40b3b1 {
+        geosphere(mut w, o)
+    } else if ctor == 0x40b734 {
+        w.setu(o, 0xcc, 5)
+        w.links[o].flags |= 0x40
+        w.setu(o, 0xa0, w.method(kind, 0x13))
+        geosphere(mut w, o)
+        w.setu(o, 0xc4, 0x3b000000)
+        let s = create(mut w, 0x14, false)
+        let r = w.random()
+        let v = (((r.to_u64() * 0x1b58) >> 32) + 0x9c4).to_f32()
+        w.setf(o, 0xc8, v)
+        w.setf(s, 0x164, v * w.fc(0x429f9e))
+        w.setf(o, 0xa8, (v * w.fc(0x429f9e)) * w.fc(0x429fa2))
+        w.setu(o, 0xb0, (w.u(o, 0xb0) & 0xff00ffff) | 0xff0000)
+        w.setf(s, 0x104, w.fc(0x429fa6))
+        w.setu(s, 0xf0, 0x640089)
+        w.setu(s, 0xf4, 0x64)
+        w.setu(s, 0xc8, 0x100)
+        finish(mut w)
+    } else if ctor == 0x40973e {
+        dust(mut w, o)
+    } else if ctor == 0x40b213 {
+        // Text: glyph numbers, ending in 0. Each glyph is 3 objects, one for each size.
+        let at: u64 = 0x44
+        while true {
+            let c = w.byte()
+            if c == 0 { break }
+            w.setu(o, at, (w.glyphs + c.to_u64() * 3).to_u32())
+            at += 4
+        }
+    }
+}
+
+/// 1024 random points in a cylinder, for the falling particles.
+fn dust(mut w: h7.world.World, o: u64) {
+    let p: Vec<f32> = []
+    let k = h7.num.f(0x38800000)
+    for _i in 0..1024 {
+        let x: i32 = 0
+        let y: i32 = 0
+        while true {
+            x = w.random().to_i32() >> 17
+            y = w.random().to_i32() >> 17
+            if x * x + y * y <= 0x10000000 { break }
+        }
+        p.push(y.to_f32() * k)
+        let h = w.random() >> 18
+        p.push(h.to_f32() * k)
+        p.push(x.to_f32() * k)
+        let s = w.random() >> 18
+        p.push(s.to_f32() * k)
+    }
+    w.setu(o, 0xbc, w.points.len().to_u32())
+    w.points.push(move p)
+}
+
+struct Geo { p: Vec<f32>, edges: Vec<[u64; 3]> }
+
+fn Geo.midpoint(mut g: Geo, mut w: h7.world.World, a0: u64, b0: u64) -> u64 {
+    let a = std.num.min(a0, b0)
+    let b = std.num.max(a0, b0)
+    for e in g.edges { if e[0] == a && e[1] == b { return e[2] } }
+    let n = g.p.len() / 3
+    g.edges.push([a, b, n])
+    let x = g.p[a * 3] + g.p[b * 3]
+    let y = g.p[a * 3 + 1] + g.p[b * 3 + 1]
+    let z = g.p[a * 3 + 2] + g.p[b * 3 + 2]
+    let r = w.random()
+    let j = ((r.to_i32().to_i64() * 0x32) >> 32).to_i32()
+    let d = j.to_f32() * h7.num.f(0x3c800000)
+    let v = h7.mat.normalize([x, y + d, z + d])
+    for i in 0..3 { g.p.push(v[i]) }
+    n
+}
+
+fn Geo.split(mut g: Geo, mut w: h7.world.World, a: u64, b: u64, c: u64, depth: u32) {
+    if depth == 2 { return }
+    let ab = g.midpoint(mut w, a, b)
+    let bc = g.midpoint(mut w, c, b)
+    let ca = g.midpoint(mut w, c, a)
+    g.split(mut w, ca, ab, a, depth - 1)
+    g.split(mut w, ca, c, bc, depth - 1)
+    g.split(mut w, ca, bc, ab, depth - 1)
+    g.split(mut w, bc, ab, b, depth - 1)
+}
+
+/// Points on a sphere, made by splitting an octahedron and nudging each new point.
+fn geosphere(mut w: h7.world.World, o: u64) {
+    let g = Geo { p: [0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0], edges: [] }
+    let n = w.u(o, 0xcc)
+    let f: [[u64; 3]; 8] = [[5, 1, 2], [5, 0, 2], [5, 1, 3], [5, 0, 3], [4, 1, 2], [4, 0, 2], [4, 1, 3], [4, 0, 3]]
+    for i in 0..8 { g.split(mut w, f[i][0], f[i][1], f[i][2], n) }
+    w.setu(o, 0xb8, (g.p.len() / 3).to_u32())
+    w.setu(o, 0xbc, w.points.len().to_u32())
+    w.points.push(move g.p)
+}
+
+/// Halves an 8-bit image into object `o`.
+fn halve(mut w: h7.world.World, src: u64, o: u64) {
+    let wd = w.u(src, 0x18) >> 1
+    let hd = w.u(src, 0x1c) >> 1
+    image8(mut w, o, wd, hd)
+    let sr = (w.u(src, 0x20) / 4).to_u64()
+    let dr = (w.u(o, 0x20) / 4).to_u64()
+    let di = w.u(o, 0x28).to_u64()
+    let d = std.mem.take(mut w.px8[di])
+    let s: [u8] = w.px8[w.u(src, 0x28).to_u64()]
+    for y in 0..hd.to_u64() {
+        for x in 0..wd.to_u64() {
+            let at = y * 2 * sr + x * 2
+            let v = s[at].to_i8().to_i32() & 0xffff
+            v = v + s[at + 1].to_i32() + s[at + sr].to_i32() + s[at + sr + 1].to_i32() + 2
+            d[y * dr + x] = (v >> 2).to_u8()
+        }
+    }
+    w.px8[di] = move d
+}
+
+/// A 3x3 blur of an 8-bit image. The centre weighs `k`.
+pub fn blur8(mut w: h7.world.World, o: u64, k: i32) {
+    let wd = (w.u(o, 0x18).to_u64() + 7) / 8 * 8
+    let hd = w.u(o, 0x1c).to_u64()
+    let r = (w.u(o, 0x20) / 4).to_u64()
+    let m = 0x10000 / (k + 9)
+    let p = std.mem.take(mut w.px8[w.u(o, 0x28).to_u64()])
+    let n = p.len()
+    let up: Vec<i32> = Vec.filled<i32>(wd + 8, 0)
+    let mid: Vec<i32> = Vec.filled<i32>(wd + 8, 0)
+    // The original seeds the row above with quirks at the left edge. Keep them.
+    for x in 0..wd {
+        let g: u64 = x / 4
+        let l = if g == 0 { p[x].to_i32() } else { p[x - 1].to_i32() }
+        let c = p[x].to_i32()
+        let e = p[std.num.min(x + 1, n - 1)].to_i32()
+        up[x] = l + c + e
+        mid[x] = if g == 0 { l + c + e } else { l + e }
+    }
+    for y in 0..hd {
+        let row = y * r
+        let nx = if y + 1 == hd { row } else { row + r }
+        let lo: Vec<i32> = Vec.filled<i32>(wd + 8, 0)
+        for x in 0..wd {
+            let left = if x < 4 { x } else { x - 1 }
+            let right = if x + 4 >= wd && wd > 8 { x } else { x + 1 }
+            lo[x] = p[nx + left].to_i32() + p[nx + x].to_i32() + p[nx + right].to_i32()
+        }
+        for x in 0..wd {
+            let v = p[row + x].to_i32() * k + up[x] + mid[x] + lo[x]
+            p[row + x] = std.num.min((v * m) >> 16, 127).to_u8()
+        }
+        up = move mid
+        mid = move lo
+    }
+    w.px8[w.u(o, 0x28).to_u64()] = move p
+}
+
+fn font(mut w: h7.world.World) {
+    w.glyphs = w.used
+    let size = w.varint().to_u64()
+    while true {
+        let skip = w.varint()
+        if skip < 0 {
+            w.used += (-skip).to_u64() * 3
+            return
+        }
+        w.used += skip.to_u64() * 3
+        let n = w.varint()
+        for _i in 0..n {
+            let g = create(mut w, 2, false)
+            let wd = w.varint().to_u64()
+            image8(mut w, g, (wd + 4).to_u32(), (size * 8).to_u32())
+            let r = (w.u(g, 0x20) / 4).to_u64()
+            let pi = w.u(g, 0x28).to_u64()
+            for x in 0..wd {
+                for y in 0..size * 8 {
+                    if ((w.b(w.ip + y / 8) >> (y & 7).to_u32()) & 1) == 0 { w.px8[pi][(y + 1) * r + x + 2] = 0x7f }
+                }
+                w.ip += size
+            }
+            finish(mut w)
+            let h = create(mut w, 2, false)
+            halve(mut w, g, h)
+            finish(mut w)
+            let q = create(mut w, 2, false)
+            halve(mut w, h, q)
+            finish(mut w)
+            blur8(mut w, g, 5)
+        }
+    }
+}
+
+/// A 1-bit picture, stored bottom row first in 8x8 cells.
+fn bitmap(mut w: h7.world.World, o: u64) {
+    let wd = w.varint().to_u64()
+    let hd = w.varint().to_u64()
+    image8(mut w, o, wd.to_u32(), (((hd + 7) & 0xfff8) + 128).to_u32())
+    w.setu(o, 0x1c, hd.to_u32())
+    let r = (w.u(o, 0x20) / 4).to_u64()
+    let pi = w.u(o, 0x28).to_u64()
+    for cy in 0..(hd + 7) / 8 {
+        for cx in 0..(wd + 7) / 8 {
+            for x in 0..8 {
+                let b = w.byte()
+                for y in 0..8 {
+                    let yy = cy * 8 + y
+                    if ((b >> y.to_u32()) & 1) != 0 && yy <= hd { w.px8[pi][(hd - yy) * r + cx * 8 + x] = 0x7f }
+                }
+            }
+        }
+    }
+}
+
+/// The sprite with many frames. Only some frames are stored; the rest are averages.
+fn frames(mut w: h7.world.World, o: u64) {
+    let n = w.varint().to_u64()
+    w.setu(o, 0x2c, n.to_u32())
+    image8(mut w, o, 0x40, (n * 0xc0).to_u32())
+    let r = (w.u(o, 0x20) / 4).to_u64()
+    let f = 0xc0 * r
+    w.setu(o, 0x38, f.to_u32())
+    let wd = w.varint().to_u64()
+    let hd = w.varint().to_u64()
+    w.setu(o, 0x18, wd.to_u32())
+    w.setu(o, 0x1c, hd.to_u32())
+    let p = std.mem.take(mut w.px8[w.u(o, 0x28).to_u64()])
+    for x in 0..wd {
+        for y in 0..hd {
+            let at = y * r + x
+            let left = n.to_i64()
+            let bit: u32 = 0
+            while true {
+                if ((w.b(w.ip) >> bit) & 1) != 0 { p[at] = 0x7f }
+                if left == 2 { p[at + f] = ((p[at - (n - 2) * f].to_u32() + p[at].to_u32()) >> 1).to_u8() }
+                if left != n.to_i64() { p[at - f] = ((p[at].to_u32() + p[at - 2 * f].to_u32()) >> 1).to_u8() }
+                at += 2 * f
+                bit += 1
+                if bit == 8 {
+                    bit = 0
+                    w.ip += 1
+                }
+                left -= 2
+                if left == 0 { break }
+            }
+            if bit != 0 { w.ip += 1 }
+        }
+    }
+    w.px8[w.u(o, 0x28).to_u64()] = move p
+}
+
+/// Turns a shape into a height field: each pixel becomes its distance to the outside.
+fn distance(mut w: h7.world.World, o: u64) {
+    let wd = w.u(o, 0x18).to_u64()
+    let hd = w.u(o, 0x1c).to_u64()
+    let r = (w.u(o, 0x20) / 4).to_u64()
+    let p = std.mem.take(mut w.px8[w.u(o, 0x28).to_u64()])
+    let n = p.len().to_i64()
+    for y in 0..hd {
+        for x in 0..wd {
+            let at = (y * r + x).to_i64()
+            let d: i64 = 0
+            if p[at.to_u64()] != 0 {
+                // The shortest path steps only through set pixels, so grow a diamond.
+                d = 1
+                while true {
+                    let hit = false
+                    for i in 0..d + 1 {
+                        let j = d - i
+                        let c: [i64; 4] = [at + j + i * r.to_i64(), at - j + i * r.to_i64(), at + j - i * r.to_i64(), at - j - i * r.to_i64()]
+                        for q in 0..4 { if c[q] < 0 || c[q] >= n || p[c[q].to_u64()] == 0 { hit = true } }
+                    }
+                    if hit { break }
+                    d += 1
+                }
+            }
+            p[at.to_u64()] = (d * 0x17).to_u8()
+        }
+    }
+    w.px8[w.u(o, 0x28).to_u64()] = move p
+}
+
+/// Slopes of a texture, 5 pixels wide, as two signed words. Bump mapping reads these.
+fn slopes(mut w: h7.world.World, o: u64) {
+    let src = w.varint().to_u64()
+    image32(mut w, o, 256, 256)
+    let d = std.mem.take(mut w.px32[w.u(o, 0x24).to_u64()])
+    let s: [u32] = w.px32[w.u(src, 0x24).to_u64()]
+    for i in 0u64..65536 {
+        let x = i & 255
+        // The original counts columns and rows in one register, so the row moves on two pixels early.
+        let y = (i >> 8) + (if x >= 2 { 1 } else { 0 })
+        let a: i32 = 0
+        let b: i32 = 0
+        for k in 0u64..5 {
+            let xx = (x + k + 254) & 255
+            let yy = (y + k + 254) & 255
+            let up = (y + 254) & 255
+            let dn = (y + 2) & 255
+            let lf = (x + 254) & 255
+            let rt = (x + 2) & 255
+            a += (s[up * 256 + xx] & 255).to_i32() - (s[dn * 256 + xx] & 255).to_i32()
+            b += (s[yy * 256 + lf] & 255).to_i32() - (s[yy * 256 + rt] & 255).to_i32()
+        }
+        d[i] = (a.to_u32() & 0xffff) | (b.to_u32() << 16)
+    }
+    w.px32[w.u(o, 0x24).to_u64()] = move d
+}
+
+/// Scales an 8-bit image. A negative size means "relative to the screen width".
+fn resize(mut w: h7.world.World, o: u64) {
+    let a = w.varint()
+    let nw: u32 = if a >= 0 { a.to_u32() } else { w.u(o, 0x18) * w.width.to_u32() / 0x140 }
+    let b = w.varint()
+    let nh: u32 = if b >= 0 { b.to_u32() } else { w.u(o, 0x1c) * w.width.to_u32() / 0x140 }
+    if nw == w.u(o, 0x18) && nh == w.u(o, 0x1c) { return }
+    let row = (nw + 7) & 0xfffffff8
+    let d: Vec<u8> = Vec.filled<u8>(((nh + 1) * row + 4).to_u64(), 0)
+    let src = h7.sprite.of(w, o)
+    let dst = h7.sprite.Target { width: nw, height: nh, row: row.to_u64() }
+    let half: [i32; 4] = [(nw << 15).to_i32(), (nh << 15).to_i32(), (nw << 15).to_i32(), (nh << 15).to_i32()]
+    if src.image != 0 && w.hq { h7.sharp.enlarge(w, o, mut d, dst) } else if src.image != 0 { h7.sprite.smooth(w.px8[src.image], src, mut d, dst, half, [255, 255, 255, 255]) }
+    w.setu(o, 0x18, nw)
+    w.setu(o, 0x1c, nh)
+    w.setu(o, 0x20, row * 4)
+    w.setu(o, 0x28, w.px8.len().to_u32())
+    w.px8.push(move d)
+}
+
+/// The ways to combine an 8-bit image with a 256-wide source.
+fn combine(mut w: h7.world.World, o: u64, op: u32) {
+    let src = w.varint().to_u64()
+    let wd = w.u(o, 0x18).to_u64()
+    let hd = w.u(o, 0x1c).to_u64()
+    let r = (w.u(o, 0x20) / 4).to_u64()
+    let d = std.mem.take(mut w.px8[w.u(o, 0x28).to_u64()])
+    let s: [u8] = w.px8[w.u(src, 0x28).to_u64()]
+    let edge: i32 = 3
+    let lane: [i32; 4] = [0; 4]
+    for i in 0..4 { lane[i] = w.h(0x42a002 - 0x410000 + i * 2).to_i32() }
+    for y in 0..hd {
+        if op == 0x1c {
+            // Fade in from the top and out at the bottom.
+            if (hd - y) > 40 { if edge < 0xa3 { edge += 4 } } else { edge -= 4 }
+        }
+        for x in 0..wd / 8 * 8 {
+            let at = y * r + x
+            let sy = if op == 0x1a { (y + 128) & 255 } else { y & 255 }
+            let v = s[sy * 256 + (x & 255)].to_i32()
+            if op == 0x1a {
+                d[at] = std.num.min((v * d[at].to_i32()) >> 8, 127).to_u8()
+            } else if op == 0x1e {
+                d[at] = v.to_u8()
+            } else {
+                let k = h7.num.s16(edge * lane[x & 3] + (x / 4).to_i32() * edge * 4)
+                let t = (k & 0xffff) >> 9
+                let p = h7.num.s16((v + (t >> 3)) * ((d[at].to_i32() ^ 0x7f) + t))
+                let q = h7.num.sats8((((p * k) >> 16) & 0xffff) >> 7)
+                d[at] = h7.num.sats8(d[at].to_i8().to_i32() + q).to_u8()
+            }
+        }
+    }
+    w.px8[w.u(o, 0x28).to_u64()] = move d
+}
+
+/// Clusters of spheres: every ball carries a ring of 5 and a ring of 3 smaller balls, two levels deep.
+fn cluster(mut w: h7.world.World, o: u64) {
+    w.setu(o, 0x108, 0x20)
+    w.setu(o, 0x104, 0x40a00000)
+    branch(mut w, w.u(o, 0xdc), w.f(o, 0x164), false)
+    finish(mut w)
+}
+
+fn turn(w: h7.world.World, at: u64) -> [f32; 9] {
+    h7.mat.axis_angle(w.fc(at), w.fc(at + 4), w.fc(at + 8), w.fc(at + 12))
+}
+
+fn branch(mut w: h7.world.World, tex: u32, radius: f32, last: bool) {
+    ring(mut w, tex, radius, last, 5, turn(w, 0x429a57), turn(w, 0x429a67))
+    ring(mut w, tex, radius, last, 3, turn(w, 0x429a77), turn(w, 0x429a87))
+}
+
+fn ring(mut w: h7.world.World, tex: u32, radius: f32, last: bool, n: u32, first: [f32; 9], step: [f32; 9]) {
+    let k = w.fc(0x429a53)
+    let arm: [f32; 3] = [0.0, (1.0 + k) * radius, 0.0]
+    let m = first
+    for _i in 0..n {
+        m = h7.mat.mul(m, step)
+        let o = create(mut w, if last { 0x14 } else { 0x2b }, false)
+        let small = radius * k
+        w.setf(o, 0x164, small)
+        w.setu(o, 0xdc, tex)
+        w.setu(o, 0x18, w.u(o, 0x18) | 1)
+        w.setu(o, 0x108, 0x10)
+        w.setu(o, 0x104, 0x40a00000)
+        w.setu(o, 0xe0, 0x4a000000)
+        w.setu(o, 0xe4, 0x4a000000)
+        w.set_m3(o, 0x70, m)
+        w.set_v3(o, 0x94, h7.mat.apply(arm, m))
+        if !last { branch(mut w, tex, small, true) }
+        finish(mut w)
+    }
+}
+
+pub fn run(mut w: h7.world.World) needs { std.tasks.Tasks } {
+    w.ip = SCRIPT
+    while step(mut w) {}
+}
+
+/// Runs one script command. Gives `false` at the end.
+pub fn step(mut w: h7.world.World) -> bool needs { std.tasks.Tasks } {
+    let op = w.byte()
+    let cur = w.cur.to_u64()
+    if op == 0 { return false }
+    if op == 1 {
+        let kind = w.byte()
+        create(mut w, kind, true)
+    } else if op == 2 {
+        finish(mut w)
+    } else if op == 3 {
+        let r = w.varint().to_u64()
+        w.regs[r] = w.varint().to_u32()
+    } else if op == 4 {
+        font(mut w)
+    } else if op == 5 {
+        frames(mut w, cur)
+    } else if op == 6 {
+        bitmap(mut w, cur)
+    } else if op == 7 {
+        image32(mut w, cur, 256, 256)
+        let t = h7.tex.build(mut w, cur)
+        let i = w.u(cur, 0x24).to_u64()
+        for k in 0..t.len() { w.px32[i][k] = t[k] }
+    } else if op >= 8 && op <= 0x10 {
+        let slot = w.byte()
+        w.add_track(cur, op - 7, slot)
+    } else if op == 0x11 {
+        let k = w.byte().to_i32()
+        blur8(mut w, cur, k)
+    } else if op == 0x13 {
+        cluster(mut w, cur)
+    } else if op == 0x14 {
+        image8(mut w, cur, 256, 256)
+        let t = h7.tex.build(mut w, cur)
+        let i = w.u(cur, 0x28).to_u64()
+        for k in 0..t.len() { w.px8[i][k] = ((t[k] & 255) >> 1).to_u8() }
+    } else if op == 0x17 {
+        finish(mut w)
+        let o = create(mut w, 2, false)
+        halve(mut w, cur, o)
+    } else if op == 0x18 {
+        distance(mut w, cur)
+    } else if op == 0x19 {
+        slopes(mut w, cur)
+    } else if op == 0x1b {
+        resize(mut w, cur)
+    } else if op == 0x1a || op == 0x1c || op == 0x1e {
+        combine(mut w, cur, op)
+    } else if op == 0x1d {
+        h7.scene.frame(mut w, 0)
+    }
+    true
+}

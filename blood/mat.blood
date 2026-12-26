@@ -1,0 +1,69 @@
+/// Small vector and matrix routines, in the original's order of operations.
+namespace h7.mat
+
+pub const IDENTITY: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+
+@inline pub fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { (a[2] * b[2] + a[1] * b[1]) + a[0] * b[0] }
+@inline pub fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+@inline pub fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+@inline pub fn scale(a: [f32; 3], k: f32) -> [f32; 3] { [a[0] * k, a[1] * k, a[2] * k] }
+
+@inline pub fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+pub fn normalize(a: [f32; 3]) -> [f32; 3] {
+    let len = ((a[0] * a[0] + a[1] * a[1]) + a[2] * a[2]).sqrt()
+    if len == 0.0 { return a }
+    scale(a, 1.0 / len)
+}
+
+/// Row vector times matrix.
+pub fn apply(v: [f32; 3], m: [f32; 9]) -> [f32; 3] {
+    [
+        (v[0] * m[0] + v[1] * m[3]) + v[2] * m[6]
+        (v[0] * m[1] + v[1] * m[4]) + v[2] * m[7]
+        (v[0] * m[2] + v[1] * m[5]) + v[2] * m[8]
+    ]
+}
+
+pub fn mul(a: [f32; 9], b: [f32; 9]) -> [f32; 9] {
+    let c: [f32; 9] = [0.0; 9]
+    for r in 0..3 {
+        for k in 0..3 {
+            c[r * 3 + k] = (a[r * 3] * b[k] + a[r * 3 + 1] * b[3 + k]) + a[r * 3 + 2] * b[6 + k]
+        }
+    }
+    c
+}
+
+/// Sine and cosine stay in double precision until they meet an `f32`, as on the FPU.
+@inline fn mx(a: f32, b: f64) -> f32 { (a.to_f64() * b).to_f32() }
+@inline fn ax(a: f32, b: f64) -> f32 { (a.to_f64() + b).to_f32() }
+
+pub fn axis_angle(angle: f32, x: f32, y: f32, z: f32) -> [f32; 9] {
+    let s = angle.to_f64().sin()
+    let c = angle.to_f64().cos()
+    let k = (1.0 - c).to_f32()
+    let xk = x * k
+    let yk = y * k
+    let zk = z * k
+    [
+        ax(xk * x, c), xk * y + mx(z, s), xk * z - mx(y, s)
+        yk * x - mx(z, s), ax(yk * y, c), yk * z + mx(x, s)
+        zk * x + mx(y, s), zk * y - mx(x, s), ax(zk * z, c)
+    ]
+}
+
+/// The inverse of a matrix.
+pub fn inverse(m: [f32; 9]) -> [f32; 9] {
+    let c0 = m[4] * m[8] - m[7] * m[5]
+    let c1 = m[7] * m[2] - m[1] * m[8]
+    let c2 = m[1] * m[5] - m[4] * m[2]
+    let det = 1.0 / ((c0 * m[0] + c1 * m[3]) + c2 * m[6])
+    [
+        c0 * det, c1 * det, c2 * det
+        (m[6] * m[5] - m[3] * m[8]) * det, (m[0] * m[8] - m[6] * m[2]) * det, (m[3] * m[2] - m[0] * m[5]) * det
+        (m[3] * m[7] - m[6] * m[4]) * det, (m[6] * m[1] - m[0] * m[7]) * det, (m[0] * m[4] - m[3] * m[1]) * det
+    ]
+}

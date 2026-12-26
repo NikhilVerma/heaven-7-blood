@@ -1,0 +1,348 @@
+/// The solid shapes: where a ray meets each one.
+///
+/// Every sum keeps the original's order of terms, because `f32` rounds after each step.
+/// Camera rays share one start point, so their first half is worked out once in [[prepare]].
+namespace h7.solid
+
+@derive(Copy)
+pub struct Fog { flags: u32 = 0, near: i32 = 0, far: i32 = 0, density: u32 = 0, c0: u32 = 0, c1: u32 = 0 }
+
+@derive(Copy)
+pub struct Ray {
+    o: [f32; 3] = [0.0; 3]
+    d: [f32; 3] = [0.0; 3]
+    t: f32 = 1073741824.0
+    hit: u32 = 0
+    p: [f32; 3] = [0.0; 3]
+    n: [f32; 3] = [0.0; 3]
+    fog: [Fog; 4] = [Fog {}; 4]
+    fogs: u64 = 0
+    /// The box side that was hit.
+    side: u32 = 0
+}
+
+/// One solid, unpacked from its object words for the length of a frame.
+@derive(Copy)
+pub struct Solid {
+    kind: u32 = 0
+    id: u32 = 0
+    flags: u32 = 0
+    pos: [f32; 3] = [0.0; 3]
+    m: [f32; 9] = [0.0; 9]
+    inv: [f32; 9] = [0.0; 9]
+    sign: f32 = 1.0
+    /// Words 0x164 to 0x194: sizes and other shape values.
+    k: [f32; 13] = [0.0; 13]
+    fog: Fog = Fog {}
+}
+
+pub fn of(w: h7.world.World, o: u64) -> Solid {
+    let s = Solid { kind: w.links[o].kind, id: o.to_u32(), flags: w.u(o, 0x18), pos: w.v3(o, 0x40) }
+    s.m = w.m3(o, 0x1c)
+    s.inv = w.m3(o, 0x130)
+    s.sign = w.f(o, 0xf8)
+    for i in 0..13 { s.k[i] = w.f(o, 0x164 + i * 4) }
+    s.fog = Fog { flags: (s.flags & 0x80) | 2, density: w.u(o, 0x11c), c0: w.u(o, 0x114), c1: w.u(o, 0x118) }
+    s
+}
+
+/// A direction in the solid's own space.
+@inline pub fn turn_in(m: [f32; 9], v: [f32; 3]) -> [f32; 3] {
+    [
+        (m[0] * v[0] + m[3] * v[1]) + m[6] * v[2]
+        (m[1] * v[0] + m[7] * v[2]) + m[4] * v[1]
+        (m[2] * v[0] + m[5] * v[1]) + m[8] * v[2]
+    ]
+}
+
+@inline pub fn point_in(s: Solid, p: [f32; 3]) -> [f32; 3] { turn_in(s.inv, h7.mat.sub(p, s.pos)) }
+
+@inline fn neg(x: f32) -> bool { (x.to_bits() >> 31) != 0 }
+@inline fn less(a: f32, b: f32) -> bool { a.to_bits().to_i32() < b.to_bits().to_i32() }
+
+/// Keeps a hit if it is in front of the eye and nearer than the last one.
+@inline fn take(s: Solid, mut r: Ray, t: f32) -> bool {
+    if neg(t) || !less(t, r.t) { return false }
+    r.t = t
+    r.hit = s.id
+    true
+}
+
+/// The part of a hit test that depends only on where the ray starts.
+pub fn prepare(s: Solid, o: [f32; 3]) -> [f32; 6] {
+    let k = s.kind
+    if is_sphere(k) {
+        let d = h7.mat.sub(s.pos, o)
+        return [d[0], d[1], d[2], (d[1] * d[1] + d[2] * d[2]) + (d[0] * d[0] - s.k[3]), 0.0, 0.0]
+    }
+    if is_cylinder(k) { return round(s, point_in(s, o)) }
+    if k == 0x22 || k == 0x3a { return [height(s, o), 0.0, 0.0, 0.0, 0.0, 0.0] }
+    if k == 0x23 || k == 0x25 {
+        let h = -point_in(s, o)[1]
+        return [if neg(h) { h + s.k[2] } else { h - s.k[2] }, h, 0.0, 0.0, 0.0, 0.0]
+    }
+    [o[0], o[1], o[2], 0.0, 0.0, 0.0]
+}
+
+@inline pub fn is_sphere(k: u32) -> bool { k == 0x14 || k == 0x18 || k == 0x19 || k == 0x21 || k == 0x2b }
+@inline pub fn is_cylinder(k: u32) -> bool { k == 0x1a || k == 0x1c || k == 0x2c }
+
+@inline fn round(s: Solid, p: [f32; 3]) -> [f32; 6] {
+    [p[0], p[1], p[2], (p[0] * p[0] + p[2] * p[2]) - s.k[5], 0.0, 0.0]
+}
+
+/// Distance from the plane, with the original's sign.
+@inline fn height(s: Solid, p: [f32; 3]) -> f32 {
+    let q = h7.mat.sub(p, s.pos)
+    -((q[0] * s.inv[1] + q[2] * s.inv[7]) + q[1] * s.inv[4])
+}
+
+@inline fn slope(s: Solid, d: [f32; 3]) -> f32 { (d[2] * s.inv[7] + d[1] * s.inv[4]) + d[0] * s.inv[1] }
+
+/// Tests a camera ray, using the result of [[prepare]].
+pub fn first(s: Solid, a: [f32; 6], mut r: Ray) -> bool {
+    let k = s.kind
+    if is_sphere(k) {
+        let b = (r.d[2] * a[2] + r.d[1] * a[1]) + r.d[0] * a[0]
+        return ball(s, mut r, b, a[3])
+    }
+    if is_cylinder(k) {
+        let d = if k == 0x2c { r.d } else { turn_in(s.inv, r.d) }
+        return tube(s, mut r, a, d)
+    }
+    if k == 0x22 || k == 0x3a {
+        if !neg(a[0]) { return false }
+        return flat(s, mut r, a[0])
+    }
+    if k == 0x23 {
+        if neg(a[0]) != neg(a[1]) { return false }
+        return flat(s, mut r, a[0])
+    }
+    if k == 0x25 { return slab(s, mut r, a[1]) }
+    if k == 0x36 { return cube(s, mut r, [a[0], a[1], a[2]]) }
+    false
+}
+
+/// Tests any other ray: reflections and shadows.
+pub fn any(s: Solid, mut r: Ray) -> bool {
+    let k = s.kind
+    if is_sphere(k) {
+        let d = h7.mat.sub(s.pos, r.o)
+        let c = (d[0] * d[0] + (d[1] * d[1] + d[2] * d[2])) - s.k[3]
+        let b = (d[1] * r.d[1] + d[0] * r.d[0]) + d[2] * r.d[2]
+        return ball(s, mut r, b, c)
+    }
+    if k == 0x1a { return tube(s, mut r, round(s, point_in(s, r.o)), turn_in(s.inv, r.d)) }
+    if k == 0x2c { return tube(s, mut r, round(s, h7.mat.sub(r.o, s.pos)), r.d) }
+    if k == 0x22 || k == 0x3a {
+        let h = height(s, r.o)
+        if !neg(h) { return false }
+        return flat(s, mut r, h)
+    }
+    if k == 0x23 {
+        let h = height(s, r.o)
+        let e = if neg(h) { h + s.k[2] } else { h - s.k[2] }
+        if neg(e) != neg(h) { return false }
+        return flat(s, mut r, e)
+    }
+    if k == 0x25 { return slab(s, mut r, height(s, r.o)) }
+    if k == 0x36 { return cube(s, mut r, r.o) }
+    false
+}
+
+fn ball(s: Solid, mut r: Ray, b: f32, c: f32) -> bool {
+    let inside = s.kind == 0x18
+    if !inside && neg(b) { return false }
+    let q = b * b - c
+    if neg(q) { return false }
+    let e = q.sqrt()
+    if s.kind == 0x19 {
+        fog(s, mut r, h7.num.fist(b + e), h7.num.fist(b - e))
+        return false
+    }
+    take(s, mut r, if inside { b + e } else { b - e })
+}
+
+fn tube(s: Solid, mut r: Ray, a: [f32; 6], d: [f32; 3]) -> bool {
+    let q = d[0] * d[0] + d[2] * d[2]
+    let b = d[2] * a[2] + d[0] * a[0]
+    let e = b * b - q * a[3]
+    if neg(e) { return false }
+    e = e.sqrt()
+    if s.kind == 0x1c {
+        let k = -1.0 / q
+        let far = (b - e) * k
+        let near = (b + e) * k
+        if !neg(s.sign) && neg(near * d[1] + a[1]) { return false }
+        fog(s, mut r, h7.num.fist(far), h7.num.fist(near))
+        return false
+    }
+    let t = (b + e * s.sign) / (-q)
+    if neg(t) || !less(t, r.t) { return false }
+    let y = t * d[1] + a[1]
+    if neg(y) || !less(y, s.k[2]) { return false }
+    take(s, mut r, t)
+}
+
+fn flat(s: Solid, mut r: Ray, h: f32) -> bool {
+    let d = slope(s, r.d)
+    if (d.to_bits() << 1) == 0 { return false }
+    take(s, mut r, h / d)
+}
+
+fn slab(s: Solid, mut r: Ray, h: f32) -> bool {
+    let k = 1.0 / slope(s, r.d)
+    let a = (h + s.k[2]) * k
+    let b = (h - s.k[2]) * k
+    let t = a
+    if neg(a) { t = b } else if !neg(b) && !less(a, b) { t = b }
+    take(s, mut r, t)
+}
+
+/// Endless rooms: the ray leaves through one side of the box.
+fn cube(s: Solid, mut r: Ray, o: [f32; 3]) -> bool {
+    let big: f32 = 1073741824.0
+    let size: [f32; 3] = [s.k[2], big, s.k[2]]
+    let t: [f32; 3] = [0.0; 3]
+    let bits: u32 = 0
+    for i in 0..3 {
+        let v = -o[i]
+        if !neg(r.d[i]) {
+            v = v + size[i]
+            bits |= 1u32 << i.to_u32()
+        }
+        t[i] = v * (1.0 / r.d[i])
+    }
+    let side: u32 = 0
+    let e: f32 = 0.0
+    // Compared as whole numbers, like the original.
+    let x = t[0].to_bits().to_i32()
+    let y = t[1].to_bits().to_i32()
+    let z = t[2].to_bits().to_i32()
+    if (x > y && y <= z) {
+        side = (bits >> 1) | 2
+        e = t[1]
+    } else if x <= y && x < z {
+        side = bits & 1
+        e = t[0]
+    } else {
+        side = (bits >> 2) + 4
+        e = t[2]
+    }
+    let a = r.d[0] * e
+    let b = r.d[1] * e
+    let c = r.d[2] * e
+    r.side = side
+    let len = ((b * b + a * a) + c * c).sqrt()
+    if !less(len, r.t) { return false }
+    r.t = len
+    r.hit = s.id
+    // The original leaves the carry flag clear or set by its stack clean-up; a hit always counts.
+    true
+}
+
+/// Remembers the stretch of a ray that runs through fog. Up to 4 for each ray.
+fn fog(s: Solid, mut r: Ray, far: i32, near: i32) {
+    if far < 0 || r.fogs == 4 { return }
+    let f = s.fog
+    f.near = std.num.max(near, 0)
+    f.far = far
+    r.fog[r.fogs] = f
+    r.fogs += 1
+}
+
+/// Distance from a point to the surface, and whether the point counts as inside.
+pub fn inside(all: [Solid], s: Solid, p: [f32; 3]) -> (f32, bool) {
+    let k = s.kind
+    if k == 0x20 { return inside(all, all[s.k[1].to_bits().to_u64()], p) }
+    if k == 0x36 { return (h7.num.f(0x4e7f0000), true) }
+    if is_cylinder(k) {
+        let q = point_in(s, p)
+        let e = q[2] * q[2] + q[0] * q[0]
+        if neg(q[1]) || less(s.k[2], q[1]) {
+            return (((e + q[1] * q[1]).sqrt() - s.k[0]).abs(), neg(s.sign))
+        }
+        let v = (e.sqrt() - s.k[1]) * s.sign
+        return (v.abs(), neg(v))
+    }
+    if k == 0x22 || k == 0x3a {
+        let v = -height(s, p)
+        return (v.abs(), neg(v))
+    }
+    if k == 0x23 || k == 0x25 {
+        let v = height(s, p).abs()
+        let c = (v.to_bits().to_i32() < s.k[2].to_bits().to_i32()) != neg(s.sign)
+        return (v, c)
+    }
+    let d = h7.mat.sub(s.pos, p)
+    let v = (d[0] * d[0] + (d[1] * d[1] + d[2] * d[2])).sqrt()
+    v = if k == 0x18 { s.k[0] - v } else { v - s.k[0] }
+    (v.abs(), neg(v))
+}
+
+@inline pub fn along(r: Ray) -> [f32; 3] { h7.mat.add(h7.mat.scale(r.d, r.t), r.o) }
+
+fn part(s: Solid, mut r: Ray, camera: bool) -> bool {
+    if camera { first(s, prepare(s, r.o), mut r) } else { any(s, mut r) }
+}
+
+/// Tests a ray against any solid, cut-out ones included.
+pub fn meet(all: [Solid], s: Solid, a: [f32; 6], mut r: Ray, camera: bool) -> bool {
+    if s.kind == 0x20 { return cut(all, s, mut r, camera) }
+    if s.kind == 0x2d { return common(all, s, mut r, camera) }
+    if camera { first(s, a, mut r) } else { any(s, mut r) }
+}
+
+/// Type 0x20: the first part, trimmed by the parts after it.
+fn cut(all: [Solid], s: Solid, mut r: Ray, camera: bool) -> bool {
+    let start = r.t - 1.0
+    let q = Ray { o: r.o, d: r.d, t: start }
+    let a = all[s.k[1].to_bits().to_u64()]
+    part(a, mut q, camera)
+    if q.hit != a.id { return false }
+    let i: u64 = 2
+    while s.k[i].to_bits() != 0 {
+        let b = all[s.k[i].to_bits().to_u64()]
+        i += 1
+        if inside(all, b, along(q)).1 { continue }
+        q.t = start
+        part(b, mut q, camera)
+        if q.hit != b.id { return false }
+        if !inside(all, a, along(q)).1 { return false }
+    }
+    r.t = q.t
+    r.hit = q.hit
+    r.side = q.side
+    true
+}
+
+/// Type 0x2d: only the space that all parts share.
+fn common(all: [Solid], s: Solid, mut r: Ray, camera: bool) -> bool {
+    let q = Ray { o: r.o, d: r.d, t: r.t - 1.0 }
+    let i: u64 = 1
+    while s.k[i].to_bits() != 0 {
+        let a = all[s.k[i].to_bits().to_u64()]
+        i += 1
+        let t = q.t
+        let hit = q.hit
+        part(a, mut q, camera)
+        if q.hit != a.id { continue }
+        q.t = q.t + 0.5
+        let p = along(q)
+        let j: u64 = 1
+        while s.k[j].to_bits() != 0 {
+            let b = all[s.k[j].to_bits().to_u64()]
+            j += 1
+            if q.hit != b.id && !inside(all, b, p).1 {
+                q.t = t
+                q.hit = hit
+                break
+            }
+        }
+    }
+    if q.hit == 0 { return false }
+    r.t = q.t
+    r.hit = q.hit
+    r.side = q.side
+    true
+}

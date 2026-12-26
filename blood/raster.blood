@@ -1,0 +1,520 @@
+/// Turns traced grid corners into pixels.
+///
+/// The picture is drawn in strips 8 pixels high. A block splits from 8 to 4 to 2 pixels wide where
+/// its corners see different things. Elsewhere the corners are blended, which is far cheaper than tracing.
+namespace h7.raster
+
+const SAME: u32 = 0xffffff7d
+
+pub struct Strip {
+    /// 9 rows of corners, 4 layers for each.
+    v: Vec<h7.view.Layer>
+    /// The strip in which a layer slot was last filled. 0 means never.
+    stamp: Vec<u32>
+    now: u32
+    top: u64
+    mask: u32
+    /// Slots in one row of corners.
+    row: u64
+    /// Traced points, for the comparison tool: x, y, mask, then 4 layers.
+    log: Vec<u32>
+    logging: bool
+    /// First column of a tile. Always 0 in the exact path.
+    left: u64
+    /// On for the 4K path: smooth textures.
+    sharp: bool
+    /// Size of a whole block, as a power of 2.
+    base: u32
+}
+
+pub fn draw(w: h7.world.World, view: h7.view.View, mut d: [u32], stride: u64, logging: bool) -> Vec<u32> {
+    let row = (view.width + 1) * 4
+    let s = Strip {
+        v: Vec.filled<h7.view.Layer>(row * 9, h7.view.Layer {}), stamp: Vec.filled<u32>(row * 9, 0)
+        now: 0, top: 0, mask: 0, row, log: [], logging, left: 0, sharp: false, base: 3
+    }
+    // What each 8-pixel corner saw. Blocks share it with their inner points.
+    let across = view.width / 8 + 1
+    let seen: Vec<u32> = Vec.filled<u32>(across * (view.height / 8 + 1), 0)
+    for k in 0..view.height / 8 {
+        s.now += 1
+        s.top = k * 8
+        for x in 0..view.width / 8 {
+            let m: u32 = 1
+            for c in [[0u64, 0u64], [1, 0], [1, 1], [0, 1]] {
+                let at = (c[1] * 8) * row + (x + c[0]) * 32
+                let slot = (k + c[1]) * across + x + c[0]
+                if s.stamp[at] != s.now { seen[slot] = s.trace(w, view, at, true) }
+                m |= seen[slot]
+            }
+            s.mask = m
+            s.block(w, view, mut d, stride, x * 32, (k * 8) * stride + x * 8, 3)
+        }
+        // The bottom row of this strip is the top row of the next.
+        for i in 0..row {
+            if s.stamp[row * 8 + i] == s.now {
+                s.v[i] = s.v[row * 8 + i]
+                s.stamp[i] = s.now + 1
+            }
+        }
+    }
+    s.log
+}
+
+fn Strip.trace(mut s: Strip, w: h7.world.World, view: h7.view.View, slot: u64, wide: bool) -> u32 {
+    let at = slot / 4 * 4
+    let out: [h7.view.Layer; 4] = [h7.view.Layer {}; 4]
+    let y = at / s.row
+    let seen = h7.view.corner(w, view, (at - y * s.row) / 4 + s.left, s.top + y, wide, s.mask, mut out, 0)
+    if s.logging {
+        for q in [((at - y * s.row) / 4).to_u32(), (s.top + y).to_u32(), if wide { 0 } else { s.mask }] { s.log.push(q) }
+        for l in out { for q in [l.flags, l.add[0], l.add[1], l.uv[0], l.uv[1], l.light[0], l.light[1]] { s.log.push(q) } }
+    }
+    for i in 0u64..4 {
+        s.v[at + i] = out[i]
+        s.stamp[at + i] = s.now
+        if (out[i].flags & 0xc) == 0 { break }
+    }
+    seen
+}
+
+@inline fn Strip.need(mut s: Strip, w: h7.world.World, view: h7.view.View, at: u64) {
+    if s.stamp[at] != s.now { let _ = s.trace(w, view, at, false) }
+}
+
+/// Draws the square block whose top left corner is slot `a`. It is `1 << level` pixels wide.
+fn Strip.block(mut s: Strip, w: h7.world.World, view: h7.view.View, mut d: [u32], stride: u64, a: u64, px: u64, level: u32) {
+    let half = 1u64 << (level - 1)
+    let hx = half * 4
+    let hy = half * s.row
+    let b = a + hx * 2
+    let c = a + hy * 2
+    let e = b + hy * 2
+    s.need(w, view, a)
+    s.need(w, view, b)
+    s.need(w, view, e)
+    s.need(w, view, c)
+    let f = s.v[a].flags
+    let all = f | s.v[b].flags | s.v[c].flags | s.v[e].flags
+    let split = false
+    if ((f ^ s.v[c].flags) & SAME) != 0 || ((f ^ s.v[b].flags) & SAME) != 0 || ((f ^ s.v[e].flags) & SAME) != 0 {
+        split = true
+        if level < s.base { s.edges(a, b, c, e, hx, hy) }
+    } else {
+        if level == s.base {
+            // A neighbour may already know better about the middle of a shared edge.
+            split = (all & 0x80) != 0
+            for m in [a + hy, a + hx] {
+                if s.stamp[m] == s.now && (((f ^ s.v[m].flags) & SAME) != 0 || (s.v[m].flags & 0x80) != 0) { split = true }
+            }
+        }
+        if !split && (all & 2) != 0 {
+            split = s.bright(a, b, c, e, view.contrast)
+            if !split { s.v[a].flags |= 2 }
+        }
+    }
+    if split {
+        if level == 1 {
+            s.four(w, view, mut d, stride, a, px)
+            return
+        }
+        let wide = half * stride
+        s.block(w, view, mut d, stride, a + hx, px + half, level - 1)
+        s.block(w, view, mut d, stride, a + hx + hy, px + half + wide, level - 1)
+        s.block(w, view, mut d, stride, a + hy, px + wide, level - 1)
+        s.block(w, view, mut d, stride, a, px, level - 1)
+        return
+    }
+    // Layers further back go first.
+    if (s.v[a].flags & 0xc) != 0 { s.block(w, view, mut d, stride, a + 1, px, level) }
+    let g = s.v[a].flags
+    let how = g & 15
+    if (g & 0x40) != 0 {
+        if (g & 2) == 0 { return }
+        how = 6
+    }
+    if s.sharp { fill_sharp(w, [s.v[a], s.v[b], s.v[c], s.v[e]], how, level, mut d, stride, px) } else {
+        fill(w, [s.v[a], s.v[b], s.v[c], s.v[e]], how, level, mut d, stride, px)
+    }
+}
+
+/// Tells whether highlights change too much across a block.
+fn Strip.bright(s: Strip, a: u64, b: u64, c: u64, e: u64, limit: i32) -> bool {
+    let p: [u32; 4] = [s.v[a].add[1], s.v[b].add[1], s.v[c].add[1], s.v[e].add[1]]
+    for q in [[p[0], p[1]], [p[2], p[3]], [p[1], p[3]], [p[0], p[2]]] {
+        let lo = h7.num.sat16(h7.num.s16(q[0].to_i32()) - h7.num.s16(q[1].to_i32()))
+        let hi = h7.num.sat16((q[0].to_i32() >> 16) - (q[1].to_i32() >> 16))
+        if (lo ^ (lo >> 31)) > 0x4000 || (hi ^ (hi >> 31)) > limit { return true }
+    }
+    false
+}
+
+/// Before a split, blends the middle of each edge whose two ends see the same layers.
+fn Strip.edges(mut s: Strip, a: u64, b: u64, c: u64, e: u64, hx: u64, hy: u64) {
+    let x = s.alike(a, b, true)
+    if x == 2 { } else {
+        if x == 1 { s.middle(a, b, a + hx) }
+        if s.alike(a, c, false) != 0 { s.middle(a, c, a + hy) }
+    }
+    let y = s.alike(e, b, true)
+    if y == 2 { return }
+    if y == 1 { s.middle(e, b, b + hy) }
+    if s.alike(e, c, false) != 0 { s.middle(e, c, c + hx) }
+}
+
+/// 0: different. 1: the same. 2: bump mapped, so blending would show.
+/// Only some edges stop at bumps. The others must match in every layer.
+fn Strip.alike(s: Strip, p: u64, q: u64, bumps: bool) -> u32 {
+    let i: u64 = 0
+    while true {
+        let f = s.v[p + i].flags
+        if f != s.v[q + i].flags { return 0 }
+        if bumps && (f & 0x800) != 0 { return 2 }
+        if (f & 0xc) == 0 { return 1 }
+        i += 1
+    }
+    0
+}
+
+@inline fn lane(v: [u32; 2], i: u64) -> i32 { (v[i / 2] >> ((i & 1) * 16).to_u32()).to_i16().to_i32() }
+
+@inline fn halves(p: [u32; 2], q: [u32; 2]) -> [u32; 2] {
+    let o: [u32; 2] = [0; 2]
+    for i in 0u64..4 {
+        let x = (lane(p, i) >> 1) + (lane(q, i) >> 1)
+        o[i / 2] |= (x.to_u32() & 0xffff) << ((i & 1) * 16).to_u32()
+    }
+    o
+}
+
+@overflow(wrap)
+fn Strip.middle(mut s: Strip, p: u64, q: u64, to: u64) {
+    let i: u64 = 0
+    while true {
+        let a = s.v[p + i]
+        let b = s.v[q + i]
+        let m = h7.view.Layer { flags: a.flags, tex: a.tex }
+        m.light = halves(a.light, b.light)
+        m.add = halves(a.add, b.add)
+        if (a.flags & 1) == 0 { m.uv = halves(a.uv, b.uv) } else {
+            // Texture positions wrap, so go the short way round.
+            for k in 0..2 { m.uv[k] = a.uv[k] + ((((b.uv[k] - a.uv[k]) << 9).to_i32()) >> 10).to_u32() }
+        }
+        s.v[to + i] = m
+        s.stamp[to + i] = s.now
+        if (a.flags & 0xc) == 0 { return }
+        i += 1
+    }
+}
+
+/// Four pixels, each with its own ray.
+fn Strip.four(mut s: Strip, w: h7.world.World, view: h7.view.View, mut d: [u32], stride: u64, a: u64, px: u64) {
+    let b = a + 4
+    let c = a + s.row
+    let e = b + s.row
+    s.need(w, view, b)
+    s.need(w, view, e)
+    s.need(w, view, c)
+    let q = [pack(s.pixel(w, b, d[px + 1])), pack(s.pixel(w, e, d[px + stride + 1])), pack(s.pixel(w, c, d[px + stride])), pack(s.pixel(w, a, d[px]))]
+    d[px + 1] = q[0]
+    d[px + stride + 1] = q[1]
+    d[px + stride] = q[2]
+    d[px] = q[3]
+}
+
+@inline fn pack(c: [i32; 4]) -> u32 {
+    let o: u32 = 0
+    for i in 0u64..4 { o |= h7.num.satu8(h7.num.s16(c[i])).to_u32() << (i * 8).to_u32() }
+    o
+}
+
+@inline fn texel(w: h7.world.World, t: u32, u: u32, v: u32) -> u32 {
+    w.px32[t.to_u64()][((((u >> 15) & 255) << 8) | ((v >> 15) & 255)).to_u64()]
+}
+
+@inline fn byte(p: u32, i: u64) -> i32 { ((p >> (i * 8).to_u32()) & 255).to_i32() }
+
+fn Strip.pixel(s: Strip, w: h7.world.World, at: u64, under: u32) -> [i32; 4] {
+    let l = s.v[at]
+    let o: [i32; 4] = [0; 4]
+    let alpha = l.light[1] >> 16
+    let back: [i32; 4] = [0; 4]
+    let mixed = false
+    if (l.flags & 0x40) != 0 {
+        for i in 0u64..4 { back[i] = byte(under, i) }
+        mixed = true
+    } else {
+        let t: u32 = if (l.flags & 1) == 0 { 0 } else if s.sharp { join(smooth(w.px32[l.tex.to_u64()], l.uv[0], l.uv[1])) } else {
+            texel(w, l.tex, l.uv[0], l.uv[1])
+        }
+        for i in 0u64..4 {
+            let c = if (l.flags & 1) != 0 { byte(t, i) } else { lane(l.uv, i) & 0xffff }
+            o[i] = ((c * h7.num.satu8(lane(l.light, i))) & 0xffff) >> 8
+        }
+        if (l.flags & 0xc) != 0 {
+            back = s.pixel(w, at + 1, under)
+            mixed = true
+        }
+    }
+    if mixed {
+        let fade = (l.flags & 4) != 0 || (l.flags & 0x40) != 0
+        for i in 0u64..4 {
+            let x = back[i] & 0xffff
+            if fade { x = ((x.to_u32() * alpha) & 0xffff).to_i32() >> 8 }
+            o[i] = std.num.min((o[i] & 0xffff) + x, 0xffff)
+        }
+    }
+    if (l.flags & 2) != 0 {
+        for i in 0u64..4 { o[i] = h7.num.satu8(h7.num.sat16(h7.num.s16(o[i]) + (lane(l.add, i) >> 2))) }
+    }
+    o
+}
+
+@derive(Copy)
+struct Edge { light: [i32; 4], dl: [i32; 4], add: [i32; 4], da: [i32; 4], c: [i32; 4], dc: [i32; 4], uv: [u32; 2], du: [u32; 2] }
+
+@inline fn wrap9(d: u32, level: u32) -> u32 { (((d << 9).to_i32() >> 9) >> level.to_i32()).to_u32() }
+
+@overflow(wrap)
+fn edge(p: h7.view.Layer, q: h7.view.Layer, level: u32) -> Edge {
+    let e = Edge { light: [0; 4], dl: [0; 4], add: [0; 4], da: [0; 4], c: [0; 4], dc: [0; 4], uv: p.uv, du: [0; 2] }
+    let sh = level.to_i32()
+    for i in 0u64..4 {
+        let a = h7.num.satu8(lane(p.light, i))
+        let b = h7.num.satu8(lane(q.light, i))
+        e.light[i] = a << 7
+        e.dl[i] = (b << (7 - sh)) - ((a << 7) >> sh)
+        e.add[i] = h7.num.s16(lane(p.add, i) << 4)
+        e.da[i] = h7.num.s16(h7.num.s16(lane(q.add, i) << 4) - e.add[i]) >> sh
+        e.c[i] = h7.num.s16(std.num.min((lane(p.uv, i) & 0xffff) * 2, 0xffff))
+        e.dc[i] = h7.num.s16(h7.num.s16(std.num.min((lane(q.uv, i) & 0xffff) * 2, 0xffff)) - e.c[i]) >> sh
+    }
+    for k in 0..2 { e.du[k] = wrap9(q.uv[k] - p.uv[k], level) }
+    e
+}
+
+/// Blends four corners across a block. `how` is 1 textured, 2 highlight, 4 mixed over the picture.
+@overflow(wrap)
+fn fill(w: h7.world.World, v: [h7.view.Layer; 4], how: u32, level: u32, mut d: [u32], stride: u64, px: u64) {
+    let n = 1u64 << level
+    let sh = level.to_i32()
+    let l = edge(v[0], v[2], level)
+    let r = edge(v[1], v[3], level)
+    let alpha = v[1].light[1] >> 16
+    let tex = (how & 1) != 0
+    let t: [u32] = w.px32[if tex { v[0].tex.to_u64() } else { 0 }]
+    for y in 0..n {
+        let light = l.light
+        let dl: [i32; 4] = [0; 4]
+        let add = l.add
+        let da: [i32; 4] = [0; 4]
+        let c = l.c
+        let dc: [i32; 4] = [0; 4]
+        for i in 0..4 {
+            dl[i] = h7.num.s16(r.light[i] - light[i]) >> sh
+            da[i] = h7.num.s16(r.add[i] - add[i]) >> sh
+            dc[i] = h7.num.s16(r.c[i] - c[i]) >> sh
+        }
+        let at: u32 = (((l.uv[0] >> 7) & 0xffff) << 16) | ((l.uv[1] >> 7) & 0xffff)
+        let du = wrap9(r.uv[0] - l.uv[0], level)
+        let dv = wrap9(r.uv[1] - l.uv[1], level)
+        let step: u32 = (((du >> 7) & 0xffff) << 16) | ((dv >> 7) & 0xffff)
+        for x in 0..n {
+            let texel: u32 = if tex { t[(((at >> 8) & 255) | ((at & 0xff000000) >> 16)).to_u64()] } else { 0 }
+            let under = if (how & 4) != 0 { d[px + y * stride + x] } else { 0 }
+            let o: u32 = 0
+            for i in 0u64..4 {
+                if light[i] < 0 { light[i] = 0 }
+                let k = if tex { byte(texel, i) * 2 } else { c[i] }
+                let q = (k * light[i]) >> 16
+                if (how & 2) != 0 { q = h7.num.s16(q + (add[i] >> 6)) }
+                if (how & 4) != 0 {
+                    let z = ((byte(under, i).to_u32() * alpha) & 0xffff) >> 8
+                    q = h7.num.s16(std.num.min((q & 0xffff) + z.to_i32(), 0xffff))
+                }
+                o |= h7.num.satu8(q).to_u32() << (i * 8).to_u32()
+                light[i] = h7.num.s16(light[i] + dl[i])
+                add[i] = h7.num.sat16(add[i] + da[i])
+                c[i] = h7.num.sat16(c[i] + dc[i])
+            }
+            d[px + y * stride + x] = o
+            at += step
+        }
+        if y + 1 < n {
+            down(mut l)
+            down(mut r)
+        }
+    }
+}
+
+@overflow(wrap)
+fn down(mut e: Edge) {
+    for i in 0..4 {
+        e.light[i] = h7.num.s16(e.light[i] + e.dl[i])
+        e.add[i] = h7.num.sat16(e.add[i] + e.da[i])
+        e.c[i] = h7.num.s16(e.c[i] + e.dc[i])
+    }
+    for k in 0..2 { e.uv[k] += e.du[k] }
+}
+
+// ---- the 4K path ----
+
+/// Rows in one thread's share of the picture, and columns it draws before moving on.
+const BAND: u64 = 32
+const TILE: u64 = 128
+/// The first rays are this many pixels apart. That is finer for the eye than the original's 8 at 640 wide.
+const STEP: u64 = 16
+
+/// Draws a view with every core. Each band is on its own, so threads never wait for each other.
+pub fn draw_sharp(w: h7.world.World, view: h7.view.View, mut d: [u32], stride: u64) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut d, stride * BAND, |k: u64, mut c: [u32]| -> () { band(w, view, mut c, stride, k * BAND) })
+}
+
+fn band(w: h7.world.World, view: h7.view.View, mut d: [u32], stride: u64, top: u64) {
+    if top >= view.height { return }
+    let rows = std.num.min(BAND, view.height - top)
+    let row = (TILE + 1) * 4
+    let s = Strip {
+        v: Vec.filled<h7.view.Layer>(row * (BAND + 1), h7.view.Layer {}), stamp: Vec.filled<u32>(row * (BAND + 1), 0)
+        now: 0, top, mask: 0, row, log: [], logging: false, left: 0, sharp: true, base: if STEP == 32 { 5 } else if STEP == 16 { 4 } else { 3 }
+    }
+    let across = TILE / STEP + 1
+    let seen: Vec<u32> = Vec.filled<u32>(across * (BAND / STEP + 1), 0)
+    for tile in 0..(view.width + TILE - 1) / TILE {
+        s.now += 1
+        s.left = tile * TILE
+        if tile > 0 {
+            // The right edge of the last tile is the left edge of this one.
+            for y in 0..rows + 1 {
+                let to = y * row
+                for i in 0..4 {
+                    if s.stamp[to + TILE * 4 + i] == s.now - 1 {
+                        s.v[to + i] = s.v[to + TILE * 4 + i]
+                        s.stamp[to + i] = s.now
+                    }
+                }
+            }
+            for y in 0..rows / STEP + 1 { seen[y * across] = seen[y * across + across - 1] }
+        }
+        for k in 0..rows / STEP {
+            for x in 0..std.num.min(TILE, view.width - s.left) / STEP {
+                let m: u32 = 1
+                for c in [[0u64, 0u64], [1, 0], [1, 1], [0, 1]] {
+                    let at = ((k + c[1]) * row + (x + c[0]) * 4) * STEP
+                    let slot = (k + c[1]) * across + x + c[0]
+                    if s.stamp[at] != s.now { seen[slot] = s.trace(w, view, at, true) }
+                    m |= seen[slot]
+                }
+                s.mask = m
+                s.block(w, view, mut d, stride, (k * row + x * 4) * STEP, (k * stride + x) * STEP + s.left, s.base)
+            }
+        }
+    }
+}
+
+/// Four colour channels side by side, 16 bits each, so one multiply works on all of them.
+@inline @overflow(wrap)
+pub fn spread(p: u32) -> u64 { (p.to_u64() & 0xff00ff) | ((p.to_u64() & 0xff00ff00) << 24) }
+
+@inline @overflow(wrap)
+fn join(q: u64) -> u32 { ((q >> 8) & 0xff00ff).to_u32() | ((q >> 32) & 0xff00ff00).to_u32() }
+
+/// A texture point blended from its 4 nearest pixels. Each channel has 8 extra bits.
+@inline @overflow(wrap)
+fn smooth(t: [u32], u: u32, v: u32) -> u64 {
+    let a = u - 0x4000
+    let b = v - 0x4000
+    let u0 = (a >> 7) & 0xff00
+    let u1 = (u0 + 256) & 0xff00
+    let v0 = (b >> 15) & 255
+    let v1 = (v0 + 1) & 255
+    let fu = (a >> 7) & 255
+    let fv = (b >> 7) & 255
+    let k = (fu * fv) >> 8
+    spread(t[(u0 | v0).to_u64()]) * (256 + k - fu - fv).to_u64() + spread(t[(u1 | v0).to_u64()]) * (fu - k).to_u64()
+        + (spread(t[(u0 | v1).to_u64()]) * (fv - k).to_u64() + spread(t[(u1 | v1).to_u64()]) * k.to_u64())
+}
+
+@inline fn vec4(v: [i32; 4]) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([v[0].to_f32(), v[1].to_f32(), v[2].to_f32(), v[3].to_f32()])
+}
+
+/// Hides the steps between 256 levels, which show on slow fades at this size.
+pub const DITHER: [f32; 16] = [0.03, 0.53, 0.16, 0.66, 0.78, 0.28, 0.91, 0.41, 0.22, 0.72, 0.09, 0.59, 0.97, 0.47, 0.84, 0.34]
+
+/// The same blend as [[fill]] with smooth textures and no rounding on the way.
+@overflow(wrap)
+fn fill_sharp(w: h7.world.World, v: [h7.view.Layer; 4], how: u32, level: u32, mut d: [u32], stride: u64, px: u64) {
+    let n = 1u64 << level
+    let tex = (how & 1) != 0
+    let over = (how & 4) != 0
+    let t: [u32] = w.px32[if tex { v[0].tex.to_u64() } else { 0 }]
+    // Light and highlight at the 4 corners, already in final units.
+    let light: [simd<f32, 4>; 4] = [std.simd.f32x4.splat(0.0); 4]
+    let add: [simd<f32, 4>; 4] = [std.simd.f32x4.splat(0.0); 4]
+    let unit = std.simd.f32x4.splat(if tex { 0.0000152587890625 } else { 0.00390625 })
+    let quarter = std.simd.f32x4.splat(0.25)
+    for q in 0..4 {
+        let l: [i32; 4] = [0; 4]
+        let a: [i32; 4] = [0; 4]
+        let c: [i32; 4] = [0; 4]
+        for i in 0u64..4 {
+            l[i] = h7.num.satu8(lane(v[q].light, i))
+            a[i] = lane(v[q].add, i)
+            c[i] = lane(v[q].uv, i) & 0x7fff
+        }
+        light[q] = vec4(l) * unit
+        if !tex { light[q] = light[q] * vec4(c) }
+        if (how & 2) != 0 { add[q] = vec4(a) * quarter }
+    }
+    let one = 1.0 / n.to_f32()
+    let step = std.simd.f32x4.splat(one)
+    let alpha = std.simd.f32x4.splat((v[1].light[1] >> 16).to_f32() * 0.00390625)
+    let sh = level.to_i32()
+    let pu: [i32; 2] = [0; 2]
+    let ru: [i32; 2] = [0; 2]
+    let tu: [i32; 2] = [0; 2]
+    for k in 0..2 {
+        pu[k] = ((v[2].uv[k] - v[0].uv[k]) << 9).to_i32() >> 9
+        ru[k] = ((v[3].uv[k] - v[1].uv[k]) << 9).to_i32() >> 9
+        tu[k] = ((v[1].uv[k] - v[0].uv[k]) << 9).to_i32() >> 9
+    }
+    let gx = px % stride
+    let gy = px / stride
+    let zero = std.simd.f32x4.splat(0.0)
+    let full = std.simd.f32x4.splat(255.0)
+    for y in 0..n {
+        let f = std.simd.f32x4.splat(y.to_f32() * one)
+        let l = light[0] + (light[2] - light[0]) * f
+        let dl = (light[1] + (light[3] - light[1]) * f - l) * step
+        let a = add[0] + (add[2] - add[0]) * f
+        let da = (add[1] + (add[3] - add[1]) * f - a) * step
+        let yi = y.to_i32()
+        let at: [u32; 2] = [0; 2]
+        let go: [i32; 2] = [0; 2]
+        for k in 0..2 {
+            let x0 = (pu[k] * yi) >> sh
+            at[k] = v[0].uv[k] + x0.to_u32()
+            go[k] = tu[k] + ((ru[k] * yi) >> sh) - x0
+        }
+        let base = px + y * stride
+        for x in 0..n {
+            let c = l
+            if tex {
+                let xi = x.to_i32()
+                let q = smooth(t, at[0] + ((go[0] * xi) >> sh).to_u32(), at[1] + ((go[1] * xi) >> sh).to_u32())
+                c = std.simd.f32x4.from_array([(q & 0xffff).to_f32(), ((q >> 32) & 0xffff).to_f32(), ((q >> 16) & 0xffff).to_f32(), (q >> 48).to_f32()]) * l
+            }
+            c = c + a
+            if over {
+                let u = d[base + x]
+                c = c + std.simd.f32x4.from_array([(u & 255).to_f32(), ((u >> 8) & 255).to_f32(), ((u >> 16) & 255).to_f32(), (u >> 24).to_f32()]) * alpha
+            }
+            c = c + std.simd.f32x4.splat(DITHER[((gy + y) & 3) * 4 + ((gx + x) & 3)])
+            let o = std.simd.f32x4.to_array(std.simd.f32x4.min(std.simd.f32x4.max(c, zero), full))
+            d[base + x] = o[0].to_u32() | (o[1].to_u32() << 8) | (o[2].to_u32() << 16) | (o[3].to_u32() << 24)
+            l = l + dl
+            a = a + da
+        }
+    }
+}

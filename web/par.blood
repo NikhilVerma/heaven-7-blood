@@ -1,0 +1,17 @@
+/// The browser gives us one thread, so these run each piece in turn. `web/build.sh` swaps them in for `std.tasks`.
+namespace h7.par
+
+pub fn chunks<T: std.Portable>(mut items: [T], n: u64, f: |u64, mut [T]| -> () from {}) {
+    let all = items.len()
+    let i: u64 = 0
+    while i * n < all {
+        f(i, mut items[i * n..std.num.min(all, i * n + n)])
+        i += 1
+    }
+}
+
+pub fn map<T, U>(items: [T], f: |T| -> U from {}) -> Vec<U> {
+    let out: Vec<U> = Vec.with_capacity(items.len())
+    for x in items { out.push(f(x)) }
+    out
+}

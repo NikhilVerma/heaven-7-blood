@@ -1,0 +1,13 @@
+Package {
+    name: "h7"
+    version: "0.1.0"
+    entry: "h7.main"
+    ffi: .Some { value: Ffi {
+        symbols: ["h7_*"]
+        macos: Link {
+            c_sources: ["host/host.m"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-O2"]
+            frameworks: ["AppKit", "AudioToolbox", "Metal", "QuartzCore"]
+        }
+    } }
+}

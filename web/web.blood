@@ -1,0 +1,42 @@
+/// The demo as a WebAssembly module. JavaScript holds a number for each open demo or song.
+namespace h7.web
+
+pub extern service Host {
+    fn show(px: [u32], stride: u32) = "h7_show";
+}
+
+/// Loads the demo. `smooth` picks the renderer made for big sizes; without it the pixels match the original.
+@export("h7_open")
+pub fn h7_open(data: [u8], w: u32, h: u32, smooth: u32) -> u64 {
+    let q = h7.world.World.new(std.slice.to_vec(data), w.to_u64(), h.to_u64())
+    q.hq = smooth != 0
+    q.paint = true
+    h7.load.run(mut q)
+    if q.hq { h7.sharp.outlines(mut q) }
+    std.hot.box_new(move q)
+}
+
+/// Moves the demo to `time`. With `paint`, also draws it and hands the picture to `h7_show`. Answers 0 once the demo is over.
+@export("h7_frame")
+pub fn h7_frame(demo: u64, time: i32, paint: u32) -> u32 needs { Host } {
+    let q: h7.world.World = std.hot.box_take<h7.world.World>(demo)
+    q.paint = paint != 0
+    let on = h7.scene.frame(mut q, time)
+    if paint != 0 {
+        let p = q.u(q.timeline.to_u64(), 0x18).to_u64()
+        Host.show(q.px32[q.u(p, 0x24).to_u64()], q.u(p, 0x20) / 4)
+    }
+    std.hot.box_put(demo, move q)
+    if on { 1 } else { 0 }
+}
+
+@export("h7_song")
+pub fn h7_song(data: [u8]) -> u64 { std.hot.box_new(h7.song.open(std.slice.to_vec(data))) }
+
+/// Fills `out` with the next 16-bit stereo samples.
+@export("h7_mix")
+pub fn h7_mix(song: u64, mut out: [i16]) {
+    let s: h7.song.Player = std.hot.box_take<h7.song.Player>(song)
+    s.mix(mut out)
+    std.hot.box_put(song, move s)
+}

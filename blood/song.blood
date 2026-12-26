@@ -1,0 +1,564 @@
+/// The music player: unpacks the samples, steps through the patterns and mixes 44.1 kHz stereo.
+/// The song itself comes from the data file.
+namespace h7.song
+
+const SONG: u64 = 0x410286 - 0x410000
+const RATE: u32 = 44100
+/// Clock steps in a second.
+const CLOCK: u32 = 0x1234dc
+const LOW: i32 = -18432
+const HIGH: i32 = 0x6000
+
+@derive(Copy)
+struct Sample { start: u64 = 0, loop_at: u64 = 0, end: u64 = 0, flags: u32 = 0, vol: u32 = 0, pan: u32 = 0, tune: i32 = 0 }
+
+@derive(Copy)
+struct Voice {
+    on: bool = false
+    fresh: bool = true
+    smp: Sample = Sample {}
+    restart: bool = false
+    rate: u32 = 0
+    vol: u32 = 0
+    vol_now: u32 = 0
+    pan: u32 = 0
+    pan_now: u32 = 0
+    pitch: i32 = 0
+    pitch_now: i32 = 0
+    goal: i32 = 0
+    ins: u32 = 0
+    /// Offset of the instrument in the data. 0 means none.
+    at: u64 = 0
+    tune: i32 = 0
+    key: bool = false
+    fade: u32 = 0
+    vib_pos: u32 = 0
+    vib_in: u32 = 0
+    ev: u32 = 0
+    ev_t: u32 = 0
+    ep: u32 = 0
+    ep_t: u32 = 0
+    set_vol: u32 = 0
+    set_pan: u32 = 0
+    fx: u32 = 0xff
+    vfx: u32 = 0
+    glide: i32 = 0
+    slide: u32 = 0
+    up: i32 = 0
+    down: i32 = 0
+    speed: u32 = 0
+    wave: u32 = 0
+    depth: u32 = 0
+    cut: u32 = 0
+    re_t: u32 = 0
+    re_n: u32 = 0
+    re_v: u32 = 0
+    // Mixer state.
+    pos: u64 = 0
+    frac: u32 = 0
+    whole: u32 = 0
+    part: u32 = 0
+    a: i32 = 0
+    b: i32 = 0
+    da: i32 = 0
+    db: i32 = 0
+    ramp: i32 = 0
+}
+
+pub struct Player {
+    d: Vec<u8>
+    pcm: Vec<i16>
+    samples: Vec<Sample>
+    v: Vec<Voice>
+    sine: Vec<i32>
+    tick: u32
+    speed: u32
+    first: bool
+    row: u32
+    rows: u32
+    order: u32
+    jump: i32
+    seek: u32
+    at: u64
+    step: u32
+    next: u32
+    /// Samples mixed so far.
+    pub done: u64
+    // The cell now being read.
+    note: u32
+    ins: u32
+    vol: u32
+    fx: u32
+    arg: u32
+    sum: Vec<i32>
+}
+
+@inline fn Player.b(p: Player, at: u64) -> u32 { p.d[at].to_u32() }
+@inline fn Player.h(p: Player, at: u64) -> u32 { p.b(at) | (p.b(at + 1) << 8) }
+@inline fn Player.w(p: Player, at: u64) -> u32 { p.h(at) | (p.h(at + 2) << 16) }
+@inline fn s8(x: u32) -> i32 { x.to_i8().to_i32() }
+
+pub fn open(data: Vec<u8>) -> Player {
+    let p = Player {
+        d: data.clone(), pcm: [], samples: [], v: Vec.filled<Voice>(32, Voice {}), sine: []
+        tick: 0, speed: 0, first: false, row: 0, rows: 0, order: 0, jump: 0, seek: 0, at: 0, step: 0, next: 0, done: 0
+        note: 0, ins: 0, vol: 0, fx: 0, arg: 0, sum: Vec.filled<i32>(0x4000 * 2 + 16, 0)
+    }
+    let t: u64 = 0x42a0d8 - 0x410000
+    for i in 0u64..64 { p.sine.push(s8(p.b(t + i))) }
+    p.sine.push(0x40)
+    for i in 0u64..63 { p.sine.push(s8(p.b(t + 63 - i))) }
+    for i in 0..128 { p.sine.push(-p.sine[i]) }
+    let n = p.w(SONG + 0x18)
+    let table = SONG + p.w(SONG + 0x144).to_u64()
+    for i in 0..n.to_u64() { p.unpack(table + i * 18) }
+    for i in 0u64..32 {
+        p.v[i].pan = p.b(SONG + 0x24 + i)
+    }
+    p.speed = p.b(SONG + 0x10)
+    p.tick = p.speed - 1
+    p.step = 0x2d86bf / p.b(SONG + 0x11)
+    p
+}
+
+/// Samples hold 4 or 2 bits for each step. A step size grows and shrinks with the signal.
+@overflow(wrap)
+fn Player.unpack(mut p: Player, at: u64) {
+    let from = SONG + p.w(at).to_u64()
+    let turn = p.w(at + 4).to_u64()
+    let len = p.w(at + 8).to_u64()
+    let bits: u32 = if p.b(at + 12) == 6 { 2 } else { 4 }
+    let flags = p.b(at + 13)
+    let start = p.pcm.len()
+    let acc: i32 = 0
+    let size: i32 = 0
+    for i in 0..len {
+        let shift = (i.to_u32() * bits) & 7
+        let c = p.b(from + i * bits.to_u64() / 8) >> shift
+        let scale = p.h(0x42a026 - 0x410000 + size.to_u64() * 2)
+        let top: u32 = if bits == 4 { 8 } else { 2 }
+        let k = c & (top - 1)
+        size += s8(p.b((if bits == 4 { 0x42a01cu64 } else { 0x42a024 }) - 0x410000 + k.to_u64()))
+        size = std.num.clamp(size, 0, 0x58)
+        let m = (if bits == 4 { scale * k } else { scale * (k * 3 + 1) }) >> 2
+        acc += if (c & top) != 0 { -(m.to_i32()) } else { m.to_i32() }
+        acc = h7.num.sat16(acc)
+        p.pcm.push(acc.to_i16())
+    }
+    let end = len
+    if (flags & 8) != 0 && (flags & 16) != 0 {
+        // Loops that go back and forth are stored unrolled.
+        let i = start + len - 1
+        while i > start + turn {
+            i -= 1
+            p.pcm.push(p.pcm[i])
+        }
+        end = len * 2 - turn - 1
+    } else if (flags & 8) != 0 { p.pcm.push(p.pcm[start + turn]) } else { p.pcm.push(p.pcm[start + len - 1]) }
+    p.samples.push(Sample {
+        start, loop_at: start + turn, end: start + end, flags
+        vol: p.b(at + 14), pan: p.b(at + 15), tune: p.h(at + 16).to_i16().to_i32()
+    })
+}
+
+// ---- patterns ----
+
+@inline fn limit(x: i32) -> i32 { std.num.clamp(x, -18432, 0x6000) }
+
+@overflow(wrap)
+fn pitch_of(note: u32, tune: i32) -> i32 { (0x3000 - ((note << 8).to_i32() + tune)).to_i16().to_i32() }
+
+@overflow(wrap)
+fn Player.cell(mut p: Player, c: u64) {
+    let tie = p.fx == 3 || p.fx == 5 || p.vol >= 0xf0
+    let off = false
+    if (p.fx == 0x14 && p.arg == 0) || p.note == 0x61 {
+        if p.note == 0x61 && !(p.fx == 0x14 && p.arg == 0) { p.note = 0 }
+        off = true
+        p.v[c].key = false
+    }
+    if p.ins != 0 && p.ins != 0xff { p.v[c].ins = p.ins }
+    if p.v[c].ins == 0 { return }
+    if p.note != 0 {
+        if p.ins != 0 { p.v[c].key = true }
+        if p.fx == 0x31 && p.arg != 0 { return }
+        let n = p.note - 1
+        if tie { p.v[c].goal = pitch_of(n, p.v[c].tune) } else {
+            p.v[c].fresh = true
+            let i = SONG + p.w(SONG + 0x148).to_u64() + (p.v[c].ins - 1).to_u64() * 0xd0
+            let k = p.b(i + 2 + n.to_u64())
+            if k == 0xff { return }
+            let s = p.samples[(k + p.h(i)).to_u64()]
+            p.v[c].on = true
+            p.v[c].smp = s
+            if p.ins != 0 {
+                p.v[c].at = i
+                p.v[c].set_vol = s.vol
+                p.v[c].set_pan = s.pan
+            }
+            p.v[c].tune = s.tune
+            let q = pitch_of(n, s.tune)
+            p.v[c].pitch = q
+            p.v[c].pitch_now = q
+            p.v[c].goal = q
+            p.v[c].restart = true
+            p.v[c].wave = 0
+            p.v[c].re_t = 0
+        }
+    }
+    if p.v[c].key && p.ins != 0 {
+        p.v[c].vol = p.v[c].set_vol
+        p.v[c].vol_now = p.v[c].set_vol
+        p.v[c].pan = p.v[c].set_pan
+        p.v[c].pan_now = p.v[c].set_pan
+        p.v[c].fade = 0x8000
+        p.v[c].vib_pos = 0
+        p.v[c].vib_in = 0
+        p.v[c].ev = 0
+        p.v[c].ev_t = 0
+        p.v[c].ep = 0
+        p.v[c].ep_t = 0
+    }
+    if off && p.ins == 0 && p.v[c].at != 0 && p.b(p.v[c].at + 0x68) == 0 { p.v[c].fade = 0 }
+}
+
+fn Player.level(mut p: Player, c: u64, x: u32) {
+    p.v[c].vol = x
+    p.v[c].vol_now = x
+}
+
+/// What a cell's volume column and effect do on the row itself.
+fn Player.start(mut p: Player, c: u64) {
+    let kind = p.vol >> 4
+    let x = p.vol & 15
+    p.v[c].vfx = kind
+    if kind >= 1 && kind <= 5 { p.level(c, x + (kind - 1) * 16) } else if kind == 8 {
+        p.level(c, if p.v[c].vol < x { 0 } else { p.v[c].vol - x })
+    } else if kind == 9 { p.level(c, std.num.min(p.v[c].vol + x, 0x40)) } else if kind == 12 {
+        p.v[c].pan = x * 17
+        p.v[c].pan_now = x * 17
+    }
+    if p.fx >= 0x34 { return }
+    let f = p.fx
+    let a = p.arg
+    p.v[c].fx = f
+    if f == 8 {
+        p.v[c].pan = a
+        p.v[c].pan_now = a
+    } else if f == 4 {
+        if (a & 15) != 0 { p.v[c].depth = (a & 15) << 2 }
+        if (a & 0xf0) != 0 { p.v[c].speed = (a & 0xf0) >> 2 }
+    } else if f == 20 || f == 45 || f == 48 || f == 49 { p.v[c].cut = a } else if a != 0 {
+        if f == 1 { p.v[c].up = (a << 4).to_i32() } else if f == 2 { p.v[c].down = (a << 4).to_i32() } else if f == 3 {
+            p.v[c].glide = (a << 4).to_i32()
+        } else if f == 5 || f == 6 || f == 10 { p.v[c].slide = a } else if f == 27 {
+            p.v[c].re_n = a & 15
+            p.v[c].re_v = a >> 4
+            p.v[c].re_t = 0
+        }
+    }
+}
+
+fn Player.reach(mut p: Player, c: u64) {
+    let x = p.v[c].pitch
+    let g = p.v[c].goal
+    if !p.first && x != g { x = if x > g { std.num.max(x - p.v[c].glide, g) } else { std.num.min(x + p.v[c].glide, g) } }
+    p.v[c].pitch = x
+    p.v[c].pitch_now = x
+}
+
+@overflow(wrap)
+fn Player.wobble(mut p: Player, c: u64) {
+    let x = p.sine[p.v[c].wave.to_u64()] * s8(p.v[c].depth)
+    p.v[c].pitch_now = limit((x >> 3) + p.v[c].pitch_now)
+    if !p.first { p.v[c].wave = (p.v[c].wave + p.v[c].speed) & 255 }
+}
+
+/// Effects that work on every tick.
+@overflow(wrap)
+fn Player.during(mut p: Player, c: u64) {
+    if p.v[c].vfx == 11 { p.wobble(c) } else if p.v[c].vfx == 15 { p.reach(c) }
+    let f = p.v[c].fx
+    if f == 1 || f == 2 {
+        if !p.first {
+            let x = limit(p.v[c].pitch + (if f == 1 { -p.v[c].up } else { p.v[c].down }))
+            p.v[c].pitch = x
+            p.v[c].pitch_now = x
+        }
+    } else if f == 3 { p.reach(c) } else if f == 4 { p.wobble(c) } else if f == 10 {
+        let x = p.v[c].vol
+        if !p.first {
+            let s = p.v[c].slide
+            if (s & 0xf0) != 0 { x = std.num.min(x + (s >> 4), 0x40) } else { x = if x < s { 0 } else { x - s } }
+        }
+        p.level(c, x)
+    } else if f == 48 {
+        if !p.first && p.tick == p.v[c].cut { p.level(c, 0) }
+    } else if f == 27 {
+        let t = p.v[c].re_t
+        p.v[c].re_t = (t + 1) & 255
+        if t != p.v[c].re_n { return }
+        p.v[c].re_t = 0
+        p.v[c].restart = true
+        let k = p.v[c].re_v
+        if (k & 7) == 0 { return }
+        let x = p.v[c].vol.to_i32()
+        let q = 1i32 << ((k & 7) - 1).to_i32()
+        if k == 6 { x = (x + (x >> 2)) >> 1 } else if k == 7 { x = x >> 1 } else if k < 6 { x -= q } else if k == 14 {
+            x = x + (x >> 1)
+        } else if k == 15 { x = x * 2 } else { x += q }
+        p.level(c, std.num.clamp(x, 0, 0x40).to_u32())
+    }
+}
+
+/// One envelope step. Gives the value, then moves on unless a held key keeps it in place.
+/// `at` is the point table, `m` the 4 marks after it: last point, hold point, loop start, loop end.
+@overflow(wrap)
+fn Player.envelope(p: Player, at: u64, m: u64, i0: u32, t0: u32, key: bool, back: u64, to: u64) -> [u32; 3] {
+    let i = i0
+    let t = t0
+    if t != 0 && (i & 255) == p.b(to) { i = p.b(back) }
+    let e = at + i.to_u64() * 4
+    let v = p.b(e + 2)
+    if (i & 255) == p.b(m) { return [v, i, t] }
+    let len = p.h(e).to_i16().to_i32()
+    let d = (p.h(e + 6) - p.h(e + 2)).to_i16().to_i32() * t.to_i16().to_i32()
+    if len != 0 { v = (v.to_i32() + d / len).to_u32() & 255 }
+    if t != 0 || !key || (i & 255) != p.b(m + 1) {
+        t += 1
+        if t >= p.h(e) {
+            t = 0
+            i += 1
+        }
+    }
+    [v, i, t]
+}
+
+@overflow(wrap)
+fn Player.shape(mut p: Player, c: u64) {
+    let i = p.v[c].at
+    if i != 0 {
+        let v = p.v[c]
+        let x = ((v.vol_now * 64) >> 6) & 255
+        x = ((((x * 64) & 0xffff) * v.fade) >> 20) & 255
+        if !v.key {
+            let f = p.h(i + 0x62)
+            v.fade = if v.fade < f { 0 } else { v.fade - f }
+        }
+        let e = p.envelope(i + 0x6c, i + 0x68, v.ev, v.ev_t, v.key, i + 0x6a, i + 0x6b)
+        v.vol_now = ((e[0] * x) >> 6) & 255
+        v.ev = e[1]
+        v.ev_t = e[2]
+        let q = p.envelope(i + 0xa0, i + 0x9c, v.ep, v.ep_t, v.key, i + 0x9e, i + 0x9f)
+        v.ep = q[1]
+        v.ep_t = q[2]
+        let n = s8(v.pan_now)
+        let far = if n < 0 { -1 - n } else { n }
+        v.pan_now = (v.pan_now + ((s8(q[0] - 0x20) * far) >> 5).to_u32()) & 255
+        let kind = p.b(i + 0x64)
+        let s = (if kind == 0 { p.sine[v.vib_pos.to_u64()] } else { 0 }) * s8(p.b(i + 0x66))
+        let y = s8(((s & 0xffff) >> 4).to_u32())
+        let sweep = p.b(i + 0x65)
+        if v.vib_in < sweep {
+            y = s8((y * s8(v.vib_in) / s8(sweep)).to_u32())
+            v.vib_in += 1
+        }
+        v.pitch_now = limit(s8((-y).to_u32()) + v.pitch_now)
+        v.vib_pos = (v.vib_pos + p.b(i + 0x67)) & 255
+        p.v[c] = v
+    }
+    p.v[c].rate = (p.tone(p.v[c].pitch_now) << 8) / 0x1ee
+}
+
+/// Pitch to playback rate, from four small tables.
+@overflow(wrap)
+fn Player.tone(p: Player, pitch: i32) -> u32 {
+    let k = (pitch + 0x8000).to_u32()
+    let t: u64 = 0x42a118 - 0x410000
+    let x = p.w(t + 0x60 + ((k >> 12) & 15).to_u64() * 4)
+    for q in [[0x40u64, 8u64], [0x20, 4], [0, 0]] {
+        let m = p.h(t + q[0] + ((k >> q[1].to_u32()) & 15).to_u64() * 2)
+        x = ((x.to_u64() * m.to_u64()) >> 15).to_u32()
+    }
+    x
+}
+
+@overflow(wrap)
+fn Player.advance(mut p: Player) {
+    let channels = p.w(SONG + 0xc).to_u64()
+    p.first = false
+    for c in 0..channels {
+        p.v[c].vol_now = p.v[c].vol
+        p.v[c].pan_now = p.v[c].pan
+        p.v[c].pitch_now = p.v[c].pitch
+    }
+    p.tick += 1
+    if p.tick == p.speed {
+        p.tick = 0
+        p.first = true
+        p.row += 1
+        if p.jump == -1 && p.row >= p.rows {
+            p.jump = p.order.to_i32() + 1
+            p.seek = 0
+        }
+        if p.jump != -1 {
+            let o = p.jump.to_u32()
+            if o >= p.w(SONG + 4) { o = p.w(SONG + 8) }
+            p.order = o
+            p.row = p.seek
+            p.jump = -1
+            p.at = SONG + p.w(SONG + 0x14c + p.b(SONG + 0x44 + o.to_u64()).to_u64() * 4).to_u64()
+            p.rows = p.w(p.at)
+            p.at += 4
+        }
+        for c in 0..channels {
+            p.note = 0
+            p.ins = 0
+            p.vol = 0
+            p.fx = 0
+            p.arg = 0
+            p.v[c].fx = 0xff
+            let k = p.b(p.at)
+            if k == 0 || (k & 0x1f) != c.to_u32() { continue }
+            p.at += 1
+            if (k & 0x20) != 0 {
+                p.note = p.b(p.at)
+                p.ins = p.b(p.at + 1)
+                p.at += 2
+            }
+            if (k & 0x40) != 0 {
+                p.vol = p.b(p.at)
+                p.at += 1
+            }
+            if (k & 0x80) != 0 {
+                p.fx = p.b(p.at)
+                p.arg = p.b(p.at + 1)
+                p.at += 2
+            }
+            p.cell(c)
+            p.start(c)
+        }
+        p.at += 1
+    }
+    for c in 0..channels {
+        p.during(c)
+        p.shape(c)
+    }
+}
+
+// ---- mixing ----
+
+/// Hands each voice's pitch and loudness to the mixer.
+@overflow(wrap)
+fn Player.aim(mut p: Player) {
+    for c in 0..p.w(SONG + 0xc).to_u64() {
+        let v = p.v[c]
+        if !v.on { continue }
+        if v.fresh {
+            v.fresh = false
+            v.whole = 0
+            v.part = 0
+        }
+        let x: i32 = 0
+        let y: i32 = 0
+        if v.restart || (v.whole | v.part) != 0 {
+            if v.restart {
+                v.restart = false
+                v.pos = v.smp.start
+                v.frac = 0
+            }
+            let r = (v.rate.to_u64() * 0x25aee / RATE.to_u64()).to_u32()
+            v.part = r << 16
+            v.whole = r >> 16
+            let q = (v.pan_now >> 1).to_i32()
+            x = (q * v.vol_now.to_i32()) >> 1
+            y = ((0x80 - q) * v.vol_now.to_i32()) >> 1
+        }
+        let dx = x - v.a
+        let dy = y - v.b
+        if dx <= 0x300 && dx >= -0x300 && dy <= 0x300 && dy >= -0x300 {
+            v.a = x
+            v.b = y
+            v.da = 0
+            v.db = 0
+            v.ramp = 0
+        } else {
+            // Big jumps fade over 256 samples, so notes do not click.
+            v.da = dx >> 8
+            v.db = dy >> 8
+            v.ramp = 0x100
+        }
+        p.v[c] = v
+    }
+}
+
+/// Mixes the next `out.len() / 2` stereo samples.
+@overflow(wrap)
+pub fn Player.mix(mut p: Player, mut out: [i16]) {
+    let most = std.num.min(((p.step.to_u64() * RATE.to_u64()) / 0x2469b8) & 0xfffffffe, 0x4000)
+    let left = out.len() / 2
+    let to: u64 = 0
+    while left > 0 {
+        let n = std.num.min(left, most)
+        p.chunk(n)
+        for i in 0..n * 2 { out[to + i] = h7.num.sat16(p.sum[i] >> 14).to_i16() }
+        to += n * 2
+        left -= n
+    }
+}
+
+@overflow(wrap)
+fn Player.chunk(mut p: Player, n: u64) {
+    p.done += n
+    // The song's clock, in the same steps as the picture's.
+    let scale = (CLOCK.to_u64() << 16) / RATE.to_u64()
+    let now = ((p.done * scale) >> 16).to_u32()
+    if now >= p.next {
+        while now >= p.next {
+            p.next += p.step
+            p.advance()
+        }
+        p.aim()
+    }
+    for i in 0..n * 2 { p.sum[i] = 0 }
+    for c in 0..p.w(SONG + 0xc).to_u64() {
+        let v = p.v[c]
+        if !v.on { continue }
+        if (v.whole | v.part) == 0 && v.ramp <= 0 {
+            let s = p.pcm[v.pos].to_i32()
+            for i in 0..n {
+                p.sum[i * 2] += s * v.a
+                p.sum[i * 2 + 1] += s * v.b
+            }
+            continue
+        }
+        for i in 0..n {
+            let s0 = p.pcm[v.pos].to_i32()
+            let s1: i32 = if v.pos + 1 < p.pcm.len() { p.pcm[v.pos + 1].to_i32() } else { 0 }
+            let f = (v.frac >> 16).to_i32()
+            let next = v.frac.to_u64() + v.part.to_u64()
+            v.frac = next.to_u32()
+            v.pos += v.whole.to_u64() + (next >> 32)
+            if v.pos >= v.smp.end {
+                v.frac = 0
+                if (v.smp.flags & 8) != 0 { v.pos = v.smp.loop_at } else {
+                    v.pos = v.smp.end
+                    v.whole = 0
+                    v.part = 0
+                }
+            }
+            let g = (f ^ 0xffff) >> 1
+            let h = f >> 1
+            p.sum[i * 2] += s0 * (((v.a * g) >> 16) * 2) + s1 * (((v.a * h) >> 16) * 2)
+            p.sum[i * 2 + 1] += s0 * (((v.b * g) >> 16) * 2) + s1 * (((v.b * h) >> 16) * 2)
+            v.a = std.num.max(v.a + v.da, 0)
+            v.b = std.num.max(v.b + v.db, 0)
+            v.ramp -= 1
+            if v.ramp == 0 {
+                v.da = 0
+                v.db = 0
+            }
+        }
+        p.v[c] = v
+    }
+}

@@ -1,0 +1,645 @@
+/// A 3D view: the camera, the lists of what each ray can meet, and the colour of each point.
+namespace h7.view
+
+const NIL: u32 = 0xffffffff
+const FAR: u32 = 0x4e800000
+
+@derive(Copy)
+pub struct Entry {
+    id: u32
+    dist: f32
+    pre: [f32; 6] = [0.0; 6]
+    /// Columns and rows that can see the solid: first and one past the last.
+    x0: u64 = 0
+    x1: u64 = 0
+    y0: u64 = 0
+    y1: u64 = 0
+}
+
+@derive(Copy)
+pub struct Light {
+    pos: [f32; 3], color: [f32; 3], range: f32, inv: f32, mask: u32, shine: u32
+    from: u64, to: u64
+}
+
+/// One texture layer at a grid corner.
+@derive(Copy)
+pub struct Layer {
+    flags: u32 = 0
+    tex: u32 = 0
+    add: [u32; 2] = [0; 2]
+    uv: [u32; 2] = [0; 2]
+    light: [u32; 2] = [0; 2]
+}
+
+@derive(Copy)
+pub struct Material {
+    ambient: [u32; 2] = [0; 2]
+    flat: [u32; 2] = [0; 2]
+    scale: [f32; 2] = [0.0; 2]
+    shift: [f32; 2] = [0.0; 2]
+    tex: u32 = 0
+    bump: u32 = 0
+    depth: f32 = 0.0
+    gloss: f32 = 0.0
+    power: u32 = 0
+    dark: u32 = 0
+    bit: u32 = 0
+    from: u64 = 0
+    to: u64 = 0
+}
+
+pub struct View {
+    solids: Vec<h7.solid.Solid>
+    mats: Vec<Material>
+    main: Vec<Entry>
+    /// Lists for reflections and shadows, back to back.
+    lists: Vec<Entry>
+    lights: Vec<Light>
+    emitters: Vec<u32>
+    cols: Vec<[f32; 3]>
+    rows: Vec<[f32; 3]>
+    /// A plane through the eye for each column and row.
+    colp: Vec<[f32; 4]>
+    rowp: Vec<[f32; 4]>
+    lens: Vec<f32>
+    eye: [f32; 3]
+    turn: [f32; 9]
+    ambient: [u32; 2]
+    back: [u32; 2]
+    fog: h7.solid.Fog
+    contrast: i32
+    width: u64
+    height: u64
+    wave: [f32; 6]
+    fov: f32
+    /// On for the 4K path.
+    sharp: bool
+}
+
+// ---- setup ----
+
+struct Found { solids: Vec<u32>, lights: Vec<u32>, emitters: Vec<u32>, camera: u32 }
+
+/// Active objects in tree order.
+fn find(w: h7.world.World, first: u32, mut f: Found) {
+    let o = first
+    while o != NIL && o != 0 {
+        let l = w.links[o.to_u64()]
+        if l.active {
+            let i = o.to_u64()
+            if (l.flags & 8) != 0 {
+                let one: i32 = 0x3f800000
+                if w.i(i, 0xa4) > one || w.i(i, 0xa8) > one || w.i(i, 0xac) > one { f.lights.push(o) }
+            } else if (l.flags & 4) != 0 { f.solids.push(o) } else if (l.flags & 0x10) != 0 {
+                f.camera = o
+            } else if (l.flags & 0x40) != 0 { f.emitters.push(o) }
+            find(w, l.child, mut f)
+        }
+        o = l.next
+    }
+}
+
+fn insert(mut l: Vec<Entry>, from: u64, id: u32, dist: f32) {
+    // Nearest first. Equal distances keep their order.
+    l.push(Entry { id, dist })
+    let i = l.len() - 1
+    while i > from && l[i - 1].dist.to_bits().to_i32() > dist.to_bits().to_i32() {
+        l[i] = l[i - 1]
+        i -= 1
+    }
+    l[i] = Entry { id, dist }
+}
+
+pub fn setup(mut w: h7.world.World, o: u64) -> View {
+    let into = w.u(o, 0x3c).to_u64()
+    let c0 = w.u(o, 0x2c)
+    let c1 = w.u(o, 0x30)
+    let v = View {
+        solids: Vec.filled<h7.solid.Solid>(w.used, h7.solid.Solid {}), mats: Vec.filled<Material>(w.used, Material {})
+        main: [], lists: [], lights: [], emitters: [], cols: [], rows: [], colp: [], rowp: [], lens: []
+        eye: [0.0; 3], turn: [0.0; 9], ambient: [w.u(o, 0x1c), w.u(o, 0x20)], back: [w.u(o, 0x34), w.u(o, 0x38)]
+        fog: h7.solid.Fog { flags: 2, near: 0, far: 0x400000, density: w.u(o, 0x28), c0, c1: alpha(c0, c1) }
+        contrast: h7.num.s16(w.i(o, 0x40)), width: w.u(into, 0x18).to_u64(), height: w.u(into, 0x1c).to_u64()
+        wave: [0.0; 6], fov: 0.0, sharp: w.hq
+    }
+    for i in 0u64..6 { v.wave[i] = w.fc(0x429fda + i * 4) }
+    let f = Found { solids: [], lights: [], emitters: [], camera: NIL }
+    let root = w.u(o, 0x18)
+    find(w, root, mut f)
+    // Hidden parts of cut-out solids are needed too, so unpack every solid.
+    for id in f.solids {
+        let i = id.to_u64()
+        v.solids[i] = h7.solid.of(w, i)
+        v.mats[i] = Material {
+            ambient: [w.u(i, 0x10c), w.u(i, 0x110)], flat: [w.u(i, 0xf0), w.u(i, 0xf4)]
+            scale: [w.f(i, 0xe0), w.f(i, 0xe4)], shift: [w.f(i, 0xe8), w.f(i, 0xec)]
+            tex: w.u(i, 0x160), bump: bump_image(w, i), depth: w.f(i, 0x15c), gloss: w.f(i, 0x104)
+            power: w.u(i, 0x108), dark: w.u(i, 0xc4), bit: w.u(i, 0xd8)
+        }
+    }
+    camera(mut w, mut v, f.camera.to_u64(), into)
+    let eye = v.eye
+    for id in f.solids {
+        let s = v.solids[id.to_u64()]
+        if (s.flags & 0x20) != 0 { continue }
+        let d = w.f(id.to_u64(), 0xd4)
+        if d.to_bits() == 0 { d = h7.solid.inside(v.solids, s, eye).0 }
+        insert(mut v.main, 0, id, d)
+    }
+    for i in 0..v.main.len() {
+        let s = v.solids[v.main[i].id.to_u64()]
+        let e = v.main[i]
+        e.pre = h7.solid.prepare(s, eye)
+        let x = span(s, v.colp)
+        let y = span(s, v.rowp)
+        e.x0 = x.0
+        e.x1 = x.1
+        e.y0 = y.0
+        e.y1 = y.1
+        v.main[i] = e
+    }
+    for id in f.solids {
+        let i = id.to_u64()
+        if (v.solids[i].flags & 0xc) == 0 { continue }
+        let from = v.lists.len()
+        let near = w.u(i, 0xd0)
+        for q in f.solids {
+            let j = q.to_u64()
+            if (v.solids[j].flags & 0x20) != 0 || ((near & 0x40) == 0 && q == id) || (w.u(j, 0xcc) & near) != 0 { continue }
+            let d = w.f(j, 0xd4)
+            if d.to_bits() == 0 { d = h7.solid.inside(v.solids, v.solids[j], v.solids[i].pos).0 }
+            let r = w.f(i, 0x164)
+            d = if h7.num.ibits(d) > h7.num.ibits(r) { d - r } else { 0.0 }
+            insert(mut v.lists, from, q, d)
+        }
+        v.mats[i].from = from
+        v.mats[i].to = v.lists.len()
+    }
+    // The original adds each light at the front of its list.
+    for n in 0..f.lights.len() {
+        let i = f.lights[f.lights.len() - 1 - n].to_u64()
+        let mask = w.u(i, 0xa0)
+        let pos = w.v3(i, 0x40)
+        let from = v.lists.len()
+        for q in f.solids {
+            let j = q.to_u64()
+            if (v.solids[j].flags & 0x20) != 0 || (w.u(j, 0xc8) & mask) != 0 { continue }
+            insert(mut v.lists, from, q, h7.solid.inside(v.solids, v.solids[j], pos).0)
+        }
+        for k in from..v.lists.len() { v.lists[k].pre = h7.solid.prepare(v.solids[v.lists[k].id.to_u64()], pos) }
+        v.lights.push(Light {
+            pos, color: w.v3(i, 0xa4), range: w.f(i, 0xb4), inv: w.f(i, 0xb8), mask, shine: w.u(i, 0xbc)
+            from, to: v.lists.len()
+        })
+    }
+    v.emitters = move f.emitters
+    v
+}
+
+fn plane(n0: [f32; 3], eye: [f32; 3]) -> [f32; 4] {
+    let n = h7.mat.normalize(n0)
+    [n[0], n[1], n[2], -(eye[0] * n[0] + (eye[1] * n[1] + eye[2] * n[2]))]
+}
+
+/// Signed distance from a plane to a solid's centre, and whether that is within its radius.
+fn reach(s: h7.solid.Solid, q: [f32; 4]) -> (bool, bool) {
+    let d = (s.pos[2] * q[2] + q[3]) + (s.pos[0] * q[0] + s.pos[1] * q[1])
+    (d.abs().to_bits() < s.k[0].to_bits(), h7.num.neg_bit(d))
+}
+
+/// The columns or rows that can see a solid: first, and one past the last.
+/// The search halves its range and always keeps one extra line at an edge, as the original does.
+fn span(s: h7.solid.Solid, p: [[f32; 4]]) -> (u64, u64) {
+    let k = s.kind
+    let last = p.len() - 1
+    if k == 0x22 || k == 0x23 || k == 0x25 || k == 0x36 || k == 0x3a { return (0, last + 1) }
+    let a = reach(s, p[0])
+    if !a.0 && a.1 { return (0, 0) }
+    let b = reach(s, p[last])
+    if !a.0 && !b.0 && !b.1 { return (0, 0) }
+    if a.0 && b.0 { return (0, last + 1) }
+    if a.0 { return (0, fall(s, p, 0, last) + 1) }
+    if b.0 { return (rise(s, p, 0, last), last + 1) }
+    let lo: u64 = 0
+    let hi = last
+    while true {
+        let half = (hi - lo) / 2
+        if half == 0 { return (0, 0) }
+        let mid = hi - half
+        let c = reach(s, p[mid])
+        if c.0 { return (rise(s, p, lo, mid), fall(s, p, mid + 1, hi) + 1) }
+        if c.1 { hi = mid } else { lo = mid }
+    }
+    (0, 0)
+}
+
+fn rise(s: h7.solid.Solid, p: [[f32; 4]], from: u64, to: u64) -> u64 {
+    let lo = from
+    let hi = to
+    while (hi - lo) / 2 != 0 {
+        let mid = hi - (hi - lo) / 2
+        if reach(s, p[mid]).0 { hi = mid - 1 } else { lo = mid }
+    }
+    hi
+}
+
+fn fall(s: h7.solid.Solid, p: [[f32; 4]], from: u64, to: u64) -> u64 {
+    let lo = from
+    let hi = to
+    while hi > lo && (hi - lo) / 2 != 0 {
+        let mid = hi - (hi - lo) / 2
+        if reach(s, p[mid]).0 { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+@overflow(wrap)
+fn alpha(c0: u32, c1: u32) -> u32 { ((c1 + c0 + (c0 >> 16)) << 16) | (c1 & 0xffff) }
+
+fn bump_image(w: h7.world.World, o: u64) -> u32 {
+    let b = w.u(o, 0x100)
+    if b == 0 { 0 } else { w.u(b.to_u64(), 0x24) }
+}
+
+fn camera(mut w: h7.world.World, mut v: View, c: u64, into: u64) {
+    let roll = w.f(c, 0xa8).to_f64()
+    let up: [f32; 3] = [roll.sin().to_f32(), (-roll.cos()).to_f32(), 0.0]
+    let look = h7.mat.normalize(h7.mat.sub(w.v3(w.u(c, 0xa0).to_u64(), 0x40), w.v3(c, 0x40)))
+    let side = h7.mat.normalize(h7.mat.cross(look, up))
+    let top = h7.mat.cross(side, look)
+    let m: [f32; 9] = [side[0], side[1], side[2], top[0], top[1], top[2], look[0], look[1], look[2]]
+    v.eye = w.v3(c, 0x40)
+    v.turn = h7.mat.inverse(m)
+    v.fov = w.f(c, 0xa4)
+    let wd = v.width
+    let hd = v.height
+    let t64 = w.f(c, 0xa4).to_f64().tan()
+    let t = t64.to_f32()
+    let step = (t64 + t64).to_f32() / wd.to_f32()
+    let high = (hd / 2).to_f32() * step
+    // Ray lengths, mirrored into all four quarters.
+    if !w.hq { v.lens = Vec.filled<f32>((wd + 1) * (hd + 1), 0.0) }
+    let y = high
+    for j in 0..(if w.hq { 0 } else { hd / 2 + 1 }) {
+        let k = y * y + 1.0
+        let x = t
+        for i in 0..wd / 2 + 1 {
+            let xx = if i == 0 { (t64 * t64).to_f32() } else { x * x }
+            let e = 1.0 / (xx + k).sqrt()
+            v.lens[j * (wd + 1) + i] = e
+            v.lens[j * (wd + 1) + wd - i] = e
+            v.lens[(hd - j) * (wd + 1) + i] = e
+            v.lens[(hd - j) * (wd + 1) + wd - i] = e
+            x = if i == 0 { (t64 - step.to_f64()).to_f32() } else { x - step }
+        }
+        y = y - step
+    }
+    let a = h7.mat.apply([-t, 0.0, 1.0], m)
+    let b = h7.mat.apply([step, 0.0, 0.0], m)
+    let e = h7.mat.apply([0.0, -high, 0.0], m)
+    let d = h7.mat.apply([0.0, step, 0.0], m)
+    let a0 = a
+    let g0 = h7.mat.add(a, e)
+    let e0 = e
+    for i in 0..wd + 1 {
+        // Adding a small step 3,840 times lets rounding pile up. The 4K path multiplies instead.
+        if w.hq { a = h7.mat.add(a0, h7.mat.scale(b, i.to_f32())) }
+        v.cols.push(a)
+        v.colp.push(plane(h7.mat.cross(a, h7.mat.add(a, d)), v.eye))
+        a = h7.mat.add(a, b)
+    }
+    // The row planes start from the corner past the last column.
+    let g = h7.mat.add(a, e)
+    for i in 0..hd + 1 {
+        if w.hq {
+            e = h7.mat.add(e0, h7.mat.scale(d, i.to_f32()))
+            g = h7.mat.add(g0, h7.mat.scale(d, i.to_f32()))
+        }
+        v.rows.push(e)
+        v.rowp.push(plane(h7.mat.cross(h7.mat.add(g, b), g), v.eye))
+        g = h7.mat.add(g, d)
+        e = h7.mat.add(e, d)
+    }
+}
+
+// ---- one grid corner ----
+
+/// Traces the camera ray at pixel (x, y). `mask` limits it to solids seen from the corners around it.
+/// With `wide` on it tries every solid and gives back the mask.
+pub fn corner(w: h7.world.World, v: View, x: u64, y: u64, wide: bool, mask: u32, mut out: [Layer; 4], depth: u64) -> u32 {
+    let r = h7.solid.Ray { o: v.eye }
+    r.d = h7.mat.add(v.cols[x], v.rows[y])
+    r.d = if v.sharp { unit(r.d) } else { h7.mat.scale(r.d, v.lens[y * (v.width + 1) + x]) }
+    if v.fog.density != 0 {
+        r.fog[0] = v.fog
+        r.fogs = 1
+    }
+    let seen: u32 = 0
+    for e in v.main {
+        if x < e.x0 || x >= e.x1 || y < e.y0 || y >= e.y1 { continue }
+        let i = e.id.to_u64()
+        let bit = v.mats[i].bit
+        if wide {
+            let q = r
+            q.t = h7.num.f(FAR)
+            let hit = h7.solid.meet(v.solids, v.solids[i], e.pre, mut q, true)
+            if hit {
+                seen |= bit
+                if h7.num.ibits(q.t) < h7.num.ibits(r.t) {
+                    r.t = q.t
+                    r.hit = q.hit
+                    r.side = q.side
+                }
+            } else if q.fogs != r.fogs {
+                seen |= bit
+                r.fog = q.fog
+                r.fogs = q.fogs
+            }
+        } else {
+            if h7.num.ibits(r.t) < h7.num.ibits(e.dist) { break }
+            if (mask & bit) != 0 { h7.solid.meet(v.solids, v.solids[i], e.pre, mut r, true) }
+        }
+    }
+    shade(w, v, mut r, mut out, depth, 0)
+    seen
+}
+
+@overflow(wrap)
+fn shade(w: h7.world.World, v: View, mut r: h7.solid.Ray, mut out: [Layer; 4], at: u64, deep: u32) {
+    let l = Layer {}
+    if r.hit == 0 {
+        let hi = v.back[1] & 0xffff0000
+        if hi != 0 {
+            l.light[1] = hi
+            if hi.to_i32() <= 0xfe0000 { l.flags |= 2 }
+            l.flags |= 0x40
+        }
+        l.add = [v.back[0] << 2, hi | ((v.back[1] << 2) & 0xffff)]
+        if l.add[0] != 0 || (l.add[1] & 0xffff) != 0 { l.flags |= 2 }
+        haze(r, mut l)
+        out[at] = l
+        return
+    }
+    let i = r.hit.to_u64()
+    let s = v.solids[i]
+    let m = v.mats[i]
+    l.light = [m.ambient[0] + v.ambient[0], m.ambient[1] + v.ambient[1]]
+    r.p = h7.solid.along(r)
+    l.flags = surface(w, v, s, m, mut r, mut l, deep)
+    if (s.flags & 0xc) != 0 {
+        if deep == 3 { l.flags &= 0xfffffff3 } else {
+            let q = h7.solid.Ray { o: r.p, d: r.d }
+            if v.fog.density != 0 {
+                q.fog[0] = v.fog
+                q.fogs = 1
+            }
+            if (s.flags & 0x10) != 0 {
+                let k = r.n[2] * r.d[2] + (r.n[0] * r.d[0] + r.n[1] * r.d[1])
+                q.d = h7.mat.sub(r.d, h7.mat.scale(r.n, k + k))
+            }
+            for n in m.from..m.to {
+                let e = v.lists[n]
+                if h7.num.ibits(q.t) < h7.num.ibits(e.dist) { break }
+                h7.solid.meet(v.solids, v.solids[e.id.to_u64()], e.pre, mut q, false)
+            }
+            shade(w, v, mut q, mut out, at + 1, deep + 1)
+        }
+    }
+    for g in v.lights { if (m.dark & g.mask) == 0 { shine(v, g, s, m, r, mut l) } }
+    haze(r, mut l)
+    out[at] = l
+}
+
+// ---- surfaces ----
+
+@inline fn fist(x: f32) -> u32 { h7.num.fist(x).to_u32() }
+@inline fn atan(y: f32, x: f32) -> f64 { y.to_f64().atan2(x.to_f64()) }
+@inline fn times(a: f64, k: f32) -> f32 { (a * k.to_f64()).to_f32() }
+
+/// Finds the normal and the texture position. Gives the layer's flags.
+@overflow(wrap)
+fn surface(w: h7.world.World, v: View, s: h7.solid.Solid, m: Material, mut r: h7.solid.Ray, mut l: Layer, deep: u32) -> u32 {
+    let k = s.kind
+    let mapped = (s.flags & 0x801) != 0
+    l.tex = m.tex
+    if !mapped { l.uv = m.flat }
+    if k == 0x21 {
+        r.n = h7.mat.scale(h7.mat.sub(r.p, s.pos), s.k[1])
+        let q = h7.solid.turn_in(v.turn, r.n)
+        l.uv = [fist(q[1] * m.scale[0] + m.shift[0]), fist(q[0] * m.scale[1] + m.shift[1])]
+        return s.flags
+    }
+    if h7.solid.is_sphere(k) {
+        let d = h7.mat.sub(r.p, s.pos)
+        if mapped {
+            let i = s.inv
+            let x = (i[0] * d[0] + i[3] * d[1]) + i[6] * d[2]
+            let y = (i[1] * d[0] + i[4] * d[1]) + i[7] * d[2]
+            let z = (i[2] * d[0] + i[5] * d[1]) + i[8] * d[2]
+            let e = (x * x + z * z).sqrt()
+            l.uv = [fist(times(atan(x, z), s.k[4]) + m.shift[0]), fist(times(atan(e, y), s.k[5]) + m.shift[1]) + 0x400000]
+        }
+        r.n = h7.mat.scale(d, s.k[2])
+        return s.flags
+    }
+    if h7.solid.is_cylinder(k) {
+        let q = h7.solid.point_in(s, r.p)
+        if mapped { l.uv = [fist(times(atan(q[0], q[2]), s.k[6]) + m.shift[0]), fist(q[1] * s.k[7] + m.shift[1])] }
+        let n: [f32; 3] = [q[0] * s.k[4], 0.0, q[2] * s.k[4]]
+        if (s.flags & 0x800) != 0 { n = dent(w, s, m, mut l, n, n, [0.0, 1.0, 0.0]) }
+        r.n = h7.solid.turn_in(s.m, n)
+        return s.flags
+    }
+    if k == 0x36 {
+        let n: [f32; 3] = [0.0; 3]
+        n[(r.side >> 1).to_u64()] = if (r.side & 1) != 0 { -1.0 } else { 1.0 }
+        r.n = n
+        if deep > 1 || (s.flags & 1) == 0 {
+            l.uv = m.flat
+            return s.flags & 0xffffffea
+        }
+        let c = s.k[5]
+        let x = r.p[0] - c
+        let y = r.p[1] - c
+        let z = r.p[2] - c
+        let e = (x * x + z * z).sqrt()
+        l.uv = [fist(times(atan(x, z), s.k[6]) + m.shift[0]), fist(times(atan(e, y), m.scale[1]) + m.shift[1])]
+        return s.flags
+    }
+    r.n = [s.m[3], s.m[4], s.m[5]]
+    let q = h7.solid.point_in(s, r.p)
+    if k == 0x3a {
+        l.uv = ripple(v, s, q)
+        return s.flags
+    }
+    if (k == 0x23 || k == 0x25) && h7.num.neg_bit(q[1] * s.sign) { r.n = [-r.n[0], -r.n[1], -r.n[2]] }
+    if mapped { l.uv = [fist(q[0] * m.scale[0] + m.shift[0]), fist(q[2] * m.scale[1] + m.shift[1])] }
+    if (s.flags & 0x800) != 0 {
+        r.n = dent(w, s, m, mut l, r.n, [s.m[0], s.m[1], s.m[2]], [s.m[6], s.m[7], s.m[8]])
+    }
+    s.flags
+}
+
+/// Bends a normal by the slope of the bump map.
+fn dent(w: h7.world.World, s: h7.solid.Solid, m: Material, mut l: Layer, n: [f32; 3], a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    let at = ((l.uv[0] >> 5) & 0x3fc00) / 4 + ((l.uv[1] >> 13) & 0x3fc) / 4
+    let p = w.px32[m.bump.to_u64()][at.to_u64()]
+    let hi = m.depth * (p >> 16).to_i16().to_f32()
+    let lo = m.depth * p.to_i16().to_f32()
+    if w.hq {
+        let e = slope(w.px32[m.bump.to_u64()], l.uv)
+        hi = m.depth * e[0]
+        lo = m.depth * e[1]
+    }
+    let q: [f32; 3] = [0.0; 3]
+    for i in 0..3 { q[i] = (b[i] * hi + a[i] * lo) + n[i] }
+    if (s.flags & 1) == 0 { l.uv = m.flat }
+    let e = 1.0 / ((q[1] * q[1] + q[0] * q[0]) + q[2] * q[2]).sqrt()
+    h7.mat.scale(q, e)
+}
+
+/// A ray must be exactly 1 long, or its hit points sink into the surface and shadow themselves.
+@inline fn unit(d: [f32; 3]) -> [f32; 3] { h7.mat.scale(d, 1.0 / (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()) }
+
+/// The bump map's slope, blended from 4 pixels.
+@overflow(wrap)
+fn slope(t: [u32], uv: [u32; 2]) -> [f32; 2] {
+    let a = uv[0] - 0x4000
+    let b = uv[1] - 0x4000
+    let fu = (a & 0x7fff).to_f32() * 0.000030517578125
+    let fv = (b & 0x7fff).to_f32() * 0.000030517578125
+    let o: [f32; 2] = [0.0; 2]
+    for i in 0u32..2 {
+        for j in 0u32..2 {
+            let p = t[((((a >> 15) + i) & 255) * 256 + (((b >> 15) + j) & 255)).to_u64()]
+            let k = (if i == 0 { 1.0 - fu } else { fu }) * (if j == 0 { 1.0 - fv } else { fv })
+            o[0] = o[0] + (p >> 16).to_i16().to_f32() * k
+            o[1] = o[1] + p.to_i16().to_f32() * k
+        }
+    }
+    o
+}
+
+/// The water: two moving rings bend the texture.
+fn ripple(v: View, s: h7.solid.Solid, q: [f32; 3]) -> [u32; 2] {
+    let c = v.wave
+    let len: [f32; 2] = [0.0; 2]
+    let ang: [f32; 2] = [0.0; 2]
+    for i in 0u64..2 {
+        let a = s.k[9 + i * 2] - q[0]
+        let b = s.k[10 + i * 2] - q[2]
+        len[i] = (a * a + b * b).sqrt() * c[3]
+        ang[i] = atan(a, b).to_f32()
+    }
+    let one = ((((s.k[6] + len[0]) * c[0]).to_f64().sin()) + ang[0].to_f64()).to_f32().to_f64()
+    let two = ((((s.k[8] + len[1]) * c[1]).to_f64().sin()) + ang[1].to_f64()).to_f32().to_f64()
+    let sum = times(one.sin(), len[0]) + times(two.sin(), len[1])
+    let cum = times(one.cos(), len[0]) + times(two.cos(), len[1])
+    let e = ((((s.k[6] + len[1]) * c[5]).to_f64().sin()) + c[4].to_f64()).to_f32()
+    [fist((sum * c[2]) * e), fist((cum * e) * c[2])]
+}
+
+// ---- light ----
+
+@inline fn pack(a: f32, b: f32) -> u32 { (h7.num.fist16(a).to_u32() & 0xffff) | (h7.num.fist16(b).to_u32() << 16) }
+
+@overflow(wrap)
+fn shine(v: View, g: Light, s: h7.solid.Solid, m: Material, r: h7.solid.Ray, mut l: Layer) {
+    let d = h7.mat.sub(r.p, g.pos)
+    let len = ((d[1] * d[1] + d[0] * d[0]) + d[2] * d[2]).sqrt()
+    if h7.num.ibits(len) > h7.num.ibits(g.range) { return }
+    let fade = (g.range - len) * g.inv
+    d = h7.mat.scale(d, 1.0 / len)
+    let n = r.n
+    let face = -(n[0] * d[0] + (n[1] * d[1] + n[2] * d[2]))
+    if h7.num.neg_bit(face) { return }
+    let q = h7.solid.Ray { o: g.pos, d, t: len }
+    for i in g.from..g.to {
+        let e = v.lists[i]
+        if h7.num.ibits(q.t) < h7.num.ibits(e.dist) { break }
+        if e.id == s.id { continue }
+        if h7.solid.meet(v.solids, v.solids[e.id.to_u64()], e.pre, mut q, true) {
+            l.flags |= g.mask
+            return
+        }
+    }
+    let k = face * fade
+    l.light[0] += pack(g.color[0] * k, g.color[1] * k)
+    l.light[1] += fist(g.color[2] * k)
+    let b = h7.mat.add(h7.mat.scale(n, face + face), d)
+    let p = -(b[1] * r.d[1] + (b[2] * r.d[2] + b[0] * r.d[0]))
+    if h7.num.neg_bit(p) { return }
+    let e = m.power
+    let acc = fade
+    while true {
+        if (e & 1) != 0 { acc = acc * p }
+        e = e >> 1
+        if e == 0 { break }
+        p = p * p
+    }
+    acc = acc * m.gloss
+    if h7.num.ibits(acc) < 0x3a000000 { return }
+    l.flags |= g.shine
+    let x = pack(g.color[0] * acc, g.color[1] * acc) + l.add[0]
+    let y = fist(g.color[2] * acc) + l.add[1]
+    if (x & 0xfc00) != 0 { x = (x & 0xffff0000) | 0x3ff }
+    if (x & 0xfc000000) != 0 { x = (x & 0xffff) | 0x3ff0000 }
+    if (y & 0xfc00) != 0 { y = (y & 0xffff0000) | 0x3ff }
+    l.add = [x, (y & 0xffff) | ((y + x + (x >> 16)) << 16)]
+}
+
+@inline fn lane(v: [u32; 2], i: u64) -> i32 { (v[i / 2] >> ((i & 1) * 16).to_u32()).to_i16().to_i32() }
+@inline fn addus(a: i32, b: i32) -> i32 { std.num.min((a & 0xffff) + (b & 0xffff), 0xffff) }
+
+/// Fades a point into each stretch of fog its ray passes.
+@overflow(wrap)
+fn haze(r: h7.solid.Ray, mut l: Layer) {
+    if r.fogs == 0 { return }
+    let end = h7.num.fist(r.t)
+    let used: u32 = 0
+    for n in 0..r.fogs {
+        let f = r.fog[n]
+        if end < f.near { continue }
+        used |= f.flags
+        let len = (std.num.min(end, f.far) - f.near).to_u32()
+        let thick = ((len.to_u64() * f.density.to_u64()) >> 4).to_u32().to_i32()
+        let a = h7.num.sat16(thick)
+        let k = a ^ 0x7fff
+        let add: [u32; 2] = [0; 2]
+        let light: [u32; 2] = [0; 2]
+        for i in 0u64..4 {
+            let c = h7.num.mulhw(h7.num.s16(lane([f.c0, f.c1], i) << 3), a)
+            let x = h7.num.mulhw(lane(l.add, i), k)
+            let y = h7.num.mulhw(lane(l.light, i), k)
+            let sh = ((i & 1) * 16).to_u32()
+            add[i / 2] |= addus(addus(x, x), c).to_u32() << sh
+            light[i / 2] |= addus(y, y).to_u32() << sh
+        }
+        l.add = add
+        l.light = light
+    }
+    l.flags |= used
+}
+
+// ---- comparison ----
+
+/// Adds the corners of this view to `w.probes`: every 8 pixels, or every pixel of scene `w.watch`.
+pub fn probe(mut w: h7.world.World, v: View) {
+    let n = w.scenes
+    w.scenes += 1
+    let all = w.watch != 0xffffffff
+    if all && w.watch != n { return }
+    let step: u64 = if all { 1 } else { 8 }
+    for y in 0..v.height / step + 1 {
+        for x in 0..v.width / step + 1 {
+            let out: [Layer; 4] = [Layer {}; 4]
+            let seen = corner(w, v, x * step, y * step, true, 0, mut out, 0)
+            w.probes.push(seen)
+            for i in 0..4 {
+                let l = out[i]
+                for q in [l.flags, l.tex, l.add[0], l.add[1], l.uv[0], l.uv[1], l.light[0], l.light[1]] { w.probes.push(q) }
+            }
+        }
+    }
+}

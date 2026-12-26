@@ -1,0 +1,16 @@
+# Exceed's work. Get it from scene.org; setup.sh does the rest.
+*.zip
+*.exe
+*.EXE
+/original/
+/blood/data/
+# Made from it, or by the tools
+/re/dump/
+/re/out/
+/re/ref/
+/re/ref_log.txt
+/re/h7proj.*
+/build/
+.venv/
+__pycache__/
+.DS_Store

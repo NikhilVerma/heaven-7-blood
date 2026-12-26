@@ -1,0 +1,287 @@
+/// One frame of animation: walks the object tree, moves tracks and places objects.
+namespace h7.scene
+
+const NIL: u32 = 0xffffffff
+/// Two over pi. Turns an angle into texture turns.
+const TURN: u32 = 0x3f22f983
+
+pub fn frame(mut w: h7.world.World, time: i32) -> bool needs { std.tasks.Tasks } {
+    // The scene player made last owns the frame.
+    if w.timeline == NIL { return false }
+    let o = w.timeline.to_u64()
+    visit(mut w, o, time)
+    w.links[o].active
+}
+
+fn visit(mut w: h7.world.World, o: u64, time: i32) needs { std.tasks.Tasks } {
+    if w.animate(o, time) { run(mut w, o, time) }
+}
+
+pub fn children(mut w: h7.world.World, o: u64, time: i32) needs { std.tasks.Tasks } {
+    let c = w.links[o].child
+    while c != NIL {
+        visit(mut w, c.to_u64(), time)
+        c = w.links[c.to_u64()].next
+    }
+}
+
+/// Places an object: its own matrix and position, then its parent's.
+fn place(mut w: h7.world.World, o: u64, time: i32) needs { std.tasks.Tasks } {
+    let p = w.links[o].parent
+    if p != NIL && (w.links[p.to_u64()].flags & 2) != 0 {
+        let q = p.to_u64()
+        let m = w.m3(q, 0x1c)
+        w.set_m3(o, 0x1c, h7.mat.mul(w.m3(o, 0x70), m))
+        w.set_v3(o, 0x40, h7.mat.add(h7.mat.apply(w.v3(o, 0x94), m), w.v3(q, 0x40)))
+    } else {
+        for i in 0..12 { w.setu(o, 0x1c + i * 4, w.u(o, 0x70 + i * 4)) }
+    }
+    children(mut w, o, time)
+}
+
+@overflow(wrap)
+fn solid(mut w: h7.world.World, o: u64, time: i32) needs { std.tasks.Tasks } {
+    place(mut w, o, time)
+    w.set_m3(o, 0x130, h7.mat.inverse(w.m3(o, 0x1c)))
+    let a = w.u(o, 0x114)
+    let sum = w.u(o, 0x118) + a + (a >> 16)
+    w.setu(o, 0x118, (w.u(o, 0x118) & 0xffff) | (sum << 16))
+    w.setu(o, 0xe8, w.u(o, 0x154) + 0x4000000)
+    w.setu(o, 0xec, w.u(o, 0x158) + 0x4000000)
+    let f = w.u(o, 0xfc)
+    w.setu(o, 0x15c, if (f & 0xf8000000) != 0 { f - 0x3800000 } else { f })
+    let t = w.u(o, 0xdc)
+    if t != 0 { w.setu(o, 0x160, w.u(t.to_u64(), 0x24)) } else { w.setu(o, 0x18, w.u(o, 0x18) & 0xfffffffe) }
+}
+
+fn sphere(mut w: h7.world.World, o: u64, time: i32) needs { std.tasks.Tasks } {
+    solid(mut w, o, time)
+    let r = w.f(o, 0x164)
+    let k = 1.0 / r
+    w.setf(o, 0x168, k)
+    w.setf(o, 0x170, r * r)
+    w.setf(o, 0x16c, k * w.f(o, 0xf8))
+    w.setf(o, 0x178, h7.num.f(TURN) * w.f(o, 0xe4))
+    w.setf(o, 0x174, h7.num.f(TURN) * w.f(o, 0xe0))
+}
+
+/// Turns an object around its upright axis by the time since the last frame.
+@overflow(wrap)
+fn spin(mut w: h7.world.World, o: u64, time: i32, last: u64, speed: u64, twice: bool) {
+    let d = w.i(o, last) - time
+    w.seti(o, last, time)
+    let a = d.to_f32() * w.fc(speed)
+    if twice { a = a + a }
+    let m = h7.mat.mul(h7.mat.axis_angle(a, 0.0, 1.0, 0.0), w.m3(o, 0x70))
+    w.set_m3(o, 0x4c, m)
+    w.set_m3(o, 0x70, m)
+}
+
+@overflow(wrap)
+fn run(mut w: h7.world.World, o: u64, time: i32) needs { std.tasks.Tasks } {
+    let code = w.links[o].run
+    if code == 0x409b98 { children(mut w, o, time) } else if code == 0x408255 {
+        children(mut w, o, time)
+        // Word 0x18 names the picture to show.
+        visit(mut w, w.u(o, 0x18).to_u64(), time)
+    } else if code == 0x408bda {
+        place(mut w, o, time)
+    } else if code == 0x408c22 { solid(mut w, o, time) } else if code == 0x407731 {
+        sphere(mut w, o, time)
+    } else if code == 0x40b603 || code == 0x40b656 {
+        sphere(mut w, o, time)
+        spin(mut w, o, time, 0x17c, 0x429cbc, code == 0x40b656)
+    } else if code == 0x4083f6 {
+        w.setf(o, 0xb8, 1.0 / w.f(o, 0xb4))
+        w.setu(o, 0xbc, w.u(o, 0xbc) | 2)
+        place(mut w, o, time)
+    } else if code == 0x40695b {
+        // Cut-out solids take their bounding radius straight from the script.
+        w.setu(o, 0x164, w.u(o, 0x1a8))
+        solid(mut w, o, time)
+    } else if code == 0x40724e {
+        solid(mut w, o, time)
+        w.setf(o, 0x178, w.f(o, 0x16c) * w.fc(0x429b67))
+        w.setf(o, 0x17c, w.f(o, 0xe0) * w.fc(0x429b63))
+    } else if code == 0x407278 {
+        solid(mut w, o, time)
+        let r = w.f(o, 0x168)
+        let k = 1.0 / r
+        w.setf(o, 0x170, k)
+        w.setf(o, 0x174, w.f(o, 0xf8) * k)
+        w.setf(o, 0x178, r * r)
+        let h = w.f(o, 0x16c)
+        w.setf(o, 0x184, h * h)
+        w.setf(o, 0x164, (r * r + h * h).sqrt())
+        w.setf(o, 0x180, k * w.f(o, 0xe4))
+        w.setf(o, 0x17c, h7.num.f(TURN) * w.f(o, 0xe0))
+    } else if code == 0x409916 {
+        solid(mut w, o, time)
+        waves(mut w, o, time)
+    } else if code == 0x4097ce {
+        place(mut w, o, time)
+        w.seti(o, 0xd8, time - w.i(o, 0xc0))
+        w.seti(o, 0xc0, time)
+        if !w.paint { h7.post.settle(mut w, o) }
+    } else if code == 0x40b5a4 {
+        place(mut w, o, time)
+        w.setu(o, 0xb4, w.regs[0])
+        spin(mut w, o, time, 0xc0, 0x429faa, false)
+    } else if code == 0x4081e8 {
+        // The layer that draws the sprite sets its phase, so copies do not move in step.
+        let t = ((w.caller * 0x200 * 0x3d0 + time.to_u32() * 0x3e8) >> 16) % w.u(o, 0x2c)
+        w.off8[o] = t * w.u(o, 0x38)
+    } else if code == 0x40ae69 { layer(mut w, o, time) } else if code == 0x40a542 {
+        // Fully closed or fully open: nothing to draw.
+        if w.i(o, 0x34) > 1 && w.i(o, 0x34) < 0x1ff { layer(mut w, o, time) }
+    } else if code == 0x40b6ab {
+        if w.i(o, 0x78) < 0x62 { layer(mut w, o, time) }
+    } else if code == 0x40b231 {
+        let outer = w.layers
+        w.layers = 0
+        children(mut w, o, time)
+        let l = w.layers
+        w.layers = outer
+        while l != 0 {
+            draw(mut w, l.to_u64(), o, time)
+            if w.peel { keep(mut w, l, o) }
+            l = w.u(l.to_u64(), 0x1c)
+        }
+    } else if code == 0x40a6a5 {
+        let t = time
+        let len = w.i(o, 0x24) << 6
+        if len != 0 { t = ((time % len) + len) % len }
+        children(mut w, o, t)
+        if w.probe {
+            let v = h7.view.setup(mut w, o)
+            h7.view.probe(mut w, v)
+        }
+        if w.paint {
+            let t0 = std.perf.now_ns()
+            let v = h7.view.setup(mut w, o)
+            w.cost[1] += std.perf.now_ns() - t0
+            let into = w.u(o, 0x3c).to_u64()
+            let i = w.u(into, 0x24).to_u64()
+            let d = std.mem.take(mut w.px32[i])
+            let row = (w.u(into, 0x20) / 4).to_u64()
+            if w.hq { h7.raster.draw_sharp(w, v, mut d.view_of_mut(), row) } else { let _ = h7.raster.draw(w, v, mut d, row, false) }
+            w.px32[i] = move d
+            let t1 = std.perf.now_ns()
+            if w.hq { h7.sharp.particles(mut w, v, into) } else { h7.post.particles(mut w, v, into, v.fov) }
+            w.cost[2] += std.perf.now_ns() - t1
+        }
+        if w.solo {
+            let v = h7.view.setup(mut w, o)
+            let n = v.width * v.height
+            let d: Vec<u32> = Vec.filled<u32>(n, 0)
+            for i in 0..n { d[i] = w.before[w.probes.len() + i] }
+            let log = h7.raster.draw(w, v, mut d, v.width, w.watch == w.scenes)
+            for q in log { w.log.push(q) }
+            w.scenes += 1
+            for i in 0..n { w.probes.push(d[i]) }
+        }
+    }
+}
+
+/// The water surface: 8 angles that grow with time, then their scaled sines.
+fn waves(mut w: h7.world.World, o: u64, time: i32) {
+    for i in 0u64..8 { w.setf(o, 0x168 + i * 4, w.fc(0x429fae + i * 4) * time.to_f32()) }
+    for i in 0u64..4 {
+        let a = w.f(o, 0x168 + i * 4)
+        if i >= 2 { a = a + w.fc(0x429fd6) }
+        let k = w.fc(0x429fce + (i & 1) * 4)
+        w.setf(o, 0x188 + i * 4, (a.to_f64().sin() * k.to_f64()).to_f32())
+    }
+}
+
+/// Adds a 2D layer to the list of the picture it belongs to, highest depth first. 0 ends the list.
+fn layer(mut w: h7.world.World, o: u64, time: i32) needs { std.tasks.Tasks } {
+    let z = w.i(o, 0x18)
+    let prev: u32 = 0
+    let next = w.layers
+    while next != 0 && w.i(next.to_u64(), 0x18) >= z {
+        prev = next
+        next = w.u(next.to_u64(), 0x1c)
+    }
+    w.setu(o, 0x1c, next)
+    if prev == 0 { w.layers = o.to_u32() } else { w.setu(prev.to_u64(), 0x1c, o.to_u32()) }
+    let x = w.f(o, 0x20)
+    let y = w.f(o, 0x24)
+    let p = w.links[o].parent
+    if p != NIL && (w.links[p.to_u64()].flags & 1) != 0 {
+        x = x + w.f(p.to_u64(), 0x28)
+        y = y + w.f(p.to_u64(), 0x2c)
+    }
+    w.setf(o, 0x28, x)
+    w.setf(o, 0x2c, y)
+    children(mut w, o, time)
+}
+
+/// Draws one layer into picture `into`.
+@overflow(wrap)
+fn draw(mut w: h7.world.World, o: u64, into: u64, time: i32) needs { std.tasks.Tasks } {
+    let t = std.perf.now_ns()
+    let how = w.u(o, 0x30)
+    paint(mut w, o, into, time)
+    let i: u64 = if how == 0x40a680 { 0 } else if how == 0x408d8c { 3 } else if how == 0x40b6b7 { 4 } else if how == 0x409cda { 5 } else if how == 0x408f57 { 6 } else if how == 0x408fab { 7 } else { 8 }
+    w.cost[i] += std.perf.now_ns() - t
+}
+
+@overflow(wrap)
+fn paint(mut w: h7.world.World, o: u64, into: u64, time: i32) needs { std.tasks.Tasks } {
+    let how = w.u(o, 0x30)
+    if how == 0x40a680 {
+        let t = h7.num.fist((time - (w.i(o, 0x34) << 6)).to_f32() * w.f(o, 0x38))
+        let view = w.u(o, 0x3c).to_u64()
+        w.setu(view, 0x3c, into.to_u32())
+        visit(mut w, view, t)
+        return
+    }
+    if how == 0x408d8c {
+        w.caller = o.to_u32()
+        visit(mut w, w.u(o, 0x58).to_u64(), time)
+    }
+    if !w.paint { return }
+    if w.hq {
+        if how == 0x408d8c {
+            h7.sharp.sprite(mut w, o, into)
+            return
+        }
+        if how == 0x40b6b7 {
+            h7.sharp.soften(mut w, o, into)
+            return
+        }
+        if how == 0x409cda {
+            h7.sharp.text(mut w, o, into)
+            return
+        }
+        if how == 0x408f57 {
+            h7.sharp.zoom_color(mut w, o, into)
+            return
+        }
+        if how == 0x408fab {
+            h7.sharp.zoom_light(mut w, o, into)
+            return
+        }
+    }
+    if how == 0x408d8c { h7.post.sprite(mut w, o, into) } else if how == 0x408db8 {
+        h7.post.rect(mut w, o, into)
+    } else if how == 0x409dec { h7.post.glow(mut w, o, into) } else if how == 0x40b6b7 {
+        h7.post.soften(mut w, o, into)
+    } else if how == 0x40a557 { h7.post.noise(mut w, o, into) } else if how == 0x409cda {
+        h7.post.text(mut w, o, into)
+    } else if how == 0x408f57 { h7.post.zoom_color(mut w, o, into) } else if how == 0x408fab {
+        h7.post.zoom_light(mut w, o, into)
+    }
+}
+
+/// Saves both planes after a layer, for the comparison tool.
+fn keep(mut w: h7.world.World, l: u32, into: u64) {
+    let n = (w.u(into, 0x20) / 4 * w.u(into, 0x1c)).to_u64()
+    w.log.push(l)
+    w.log.push(into.to_u32())
+    let a = w.u(into, 0x24).to_u64()
+    let b = w.u(into, 0x28).to_u64()
+    for i in 0..n { w.log.push(w.px32[a][i]) }
+    for i in 0..n { w.log.push(w.px8[b][i].to_u32()) }
+}

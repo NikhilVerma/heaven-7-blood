@@ -1,0 +1,99 @@
+/// Plays the demo in a window, in time with its music.
+namespace h7.play
+
+pub extern service Host {
+    fn open(w: u32, h: u32, full: u32) -> i32 = "h7_open";
+    fn poll() -> u32 = "h7_poll";
+    fn show(px: [u32], stride: u32) = "h7_show";
+    fn sound_open(volume: f32) -> i32 = "h7_sound_open";
+    fn sound_room() -> u32 = "h7_sound_room";
+    fn sound_push(s: [i16]) = "h7_sound_push";
+    fn sound_go(on: u32) = "h7_sound_go";
+    fn sound_at() -> f64 = "h7_sound_at";
+    fn close() = "h7_close";
+}
+
+/// The original's four sizes, then 4K and 1080p with the smooth renderer.
+const SIZES: [[u64; 2]; 6] = [[320, 176], [512, 280], [640, 352], [800, 440], [3840, 2112], [1920, 1056]]
+
+const HELP: str = "Heaven 7\n\n  play.sh [letters]\n\n  4  3840x2112, smooth (default)     5  1920x1056, smooth\n  0  320x176   1  512x280   2  640x352   3  800x440, the original's exact pixels\n  w  in a window     n  no sound     l  loop     q  quiet sound\n\n  Esc quits, space pauses, f switches full screen."
+
+@overflow(wrap)
+pub fn run(data: Vec<u8>, opts: str) needs { Host, std.sys.Stdio, std.tasks.Tasks } {
+    let size: u64 = 4
+    let full = true
+    let sound = true
+    let again = false
+    let volume: f32 = 1.0
+    let o: [u8] = opts
+    for c in o {
+        if c >= 48 && c <= 53 { size = (c - 48).to_u64() } else if c == 119 { full = false } else if c == 110 { sound = false } else if c == 108 {
+            again = true
+        } else if c == 113 { volume = 0.15 } else {
+            std.sys.Stdio.eprintln(HELP)
+            return
+        }
+    }
+    let w = h7.world.World.new(data, SIZES[size][0], SIZES[size][1])
+    w.hq = size >= 4
+    w.paint = true
+    h7.load.run(mut w)
+    if w.hq { h7.sharp.outlines(mut w) }
+    if Host.open(SIZES[size][0].to_u32(), SIZES[size][1].to_u32(), if full { 1 } else { 0 }) != 0 {
+        std.sys.Stdio.eprintln("could not open a window")
+        return
+    }
+    let song = h7.song.open(data)
+    let buf: Vec<i16> = Vec.filled<i16>(8192, 0)
+    if sound && Host.sound_open(volume) != 0 {
+        std.sys.Stdio.eprintln("no sound card, so playing without sound")
+        sound = false
+    }
+    if sound {
+        while Host.sound_room() > 65536 {
+            song.mix(mut buf)
+            Host.sound_push(buf)
+        }
+        Host.sound_go(1)
+    }
+    let start = std.perf.now_ns()
+    let begun = start
+    let last = start
+    let held: u64 = 0
+    let paused = false
+    let frames: u64 = 0
+    let slowest: u64 = 0
+    // Sample at which this showing of the demo began.
+    let zero: f64 = 0.0
+    while true {
+        let k = Host.poll()
+        if (k & 1) != 0 { break }
+        if (k & 2) != 0 {
+            paused = !paused
+            if sound { Host.sound_go(if paused { 0 } else { 1 }) }
+        }
+        let now = std.perf.now_ns()
+        if paused { start += now - last }
+        if frames > 1 && now - last > slowest { slowest = now - last }
+        last = now
+        // One big frame must not empty the buffer, so it holds up to 3 seconds.
+        while sound && Host.sound_room() > 8192 {
+            song.mix(mut buf)
+            Host.sound_push(buf)
+        }
+        let at = if sound { Host.sound_at() } else { (now - start).to_f64() * 0.0000441 }
+        let time = ((at - zero) * 2048.0 / 44100.0).to_i32()
+        if !h7.scene.frame(mut w, std.num.max(time, 0)) {
+            if !again { break }
+            zero = at
+        }
+        let p = w.u(w.timeline.to_u64(), 0x18).to_u64()
+        Host.show(w.px32[w.u(p, 0x24).to_u64()], w.u(p, 0x20) / 4)
+        frames += 1
+    }
+    Host.close()
+    held = last - begun
+    if frames > 1 {
+        std.sys.Stdio.eprintln("${frames} frames in ${held / 1000000} ms, ${frames * 1000000000 / std.num.max(held, 1)} a second, slowest ${slowest / 1000000} ms")
+    }
+}

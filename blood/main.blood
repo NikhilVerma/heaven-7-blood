@@ -1,0 +1,190 @@
+namespace h7
+
+fn push32(mut b: std.bytes.Bytes, v: [u32]) { for x in v { b.push_u32_le(x) } }
+
+/// `h7 load DIR W H DATA [OBJECT]`: writes the loaded state, for the comparison with the original.
+fn dump(w: h7.world.World, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    push32(mut b, w.w)
+    std.sys.Fs.write("$dir/words.bin", std.bytes.Bytes.into_vec(move b))?
+    let l = std.bytes.Bytes.new()
+    for i in 0..w.used {
+        let k = w.links[i]
+        push32(mut l, [k.kind, if k.active { 1 } else { 0 }, k.flags, k.next, k.child, k.parent, k.run, k.track])
+    }
+    std.sys.Fs.write("$dir/links.bin", std.bytes.Bytes.into_vec(move l))?
+    let p = std.bytes.Bytes.new()
+    for i in 0..w.used {
+        let a = w.u(i, 0x24).to_u64()
+        let c = w.u(i, 0x28).to_u64()
+        if (w.links[i].flags & 0x20) != 0 {
+            push32(mut p, [i.to_u32(), w.px32[a].len().to_u32(), w.px8[c].len().to_u32()])
+            push32(mut p, w.px32[a])
+            p.push_bytes(w.px8[c])
+        }
+    }
+    std.sys.Fs.write("$dir/images.bin", std.bytes.Bytes.into_vec(move p))?
+    let k = std.bytes.Bytes.new()
+    push32(mut k, w.keys)
+    std.sys.Fs.write("$dir/keys.bin", std.bytes.Bytes.into_vec(move k))?
+}
+
+/// `h7 anim DIR W H DATA`: reads frame times from DIR/times.bin and writes all object words after each frame.
+fn anim(mut w: h7.world.World, dir: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let t = std.sys.Fs.read("$dir/times.bin")?
+    let b = std.bytes.Bytes.new()
+    for i in 0..t.len() / 4 {
+        let v = t[i * 4].to_u32() | (t[i * 4 + 1].to_u32() << 8) | (t[i * 4 + 2].to_u32() << 16) | (t[i * 4 + 3].to_u32() << 24)
+        h7.scene.frame(mut w, v.to_i32())
+        for o in 0..w.used { w.setu(o, 0, if w.links[o].active { 1 } else { 0 }) }
+        push32(mut b, std.slice.to_vec(w.w[0..w.used * 128]))
+    }
+    std.sys.Fs.write("$dir/anim.bin", std.bytes.Bytes.into_vec(move b))?
+}
+
+/// `h7 verts DIR W H DATA`: reads DIR/times.bin and writes every 8-pixel grid corner of each 3D scene.
+fn verts(mut w: h7.world.World, dir: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let t = std.sys.Fs.read("$dir/times.bin")?
+    w.probe = true
+    for i in 0..t.len() / 4 { h7.scene.frame(mut w, word(t, i).to_i32()) }
+    let b = std.bytes.Bytes.new()
+    push32(mut b, w.probes)
+    std.sys.Fs.write("$dir/verts.bin", std.bytes.Bytes.into_vec(move b))?
+}
+
+/// `h7 solo DIR W H DATA`: draws each 3D scene over the picture found in DIR/before.bin.
+fn solo(mut w: h7.world.World, dir: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let t = std.sys.Fs.read("$dir/times.bin")?
+    let p = std.sys.Fs.read("$dir/before.bin")?
+    w.solo = true
+    w.before = Vec.filled<u32>(p.len() / 4, 0)
+    for i in 0..p.len() / 4 { w.before[i] = word(p, i) }
+    let t0 = std.perf.now_ns()
+    for i in 0..t.len() / 4 { h7.scene.frame(mut w, word(t, i).to_i32()) }
+    let t1 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("drew all scenes in ${(t1 - t0) / 1000000} ms")
+    let b = std.bytes.Bytes.new()
+    push32(mut b, w.probes)
+    std.sys.Fs.write("$dir/after.bin", std.bytes.Bytes.into_vec(move b))?
+    let l = std.bytes.Bytes.new()
+    push32(mut l, w.log)
+    std.sys.Fs.write("$dir/log.bin", std.bytes.Bytes.into_vec(move l))?
+}
+
+/// `h7 frames DIR W H DATA`: draws a finished frame for each time in DIR/times.bin.
+fn frames(mut w: h7.world.World, dir: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let t = std.sys.Fs.read("$dir/times.bin")?
+    let b = std.bytes.Bytes.new()
+    let spent: u64 = 0
+    for i in 0..t.len() / 4 {
+        let t0 = std.perf.now_ns()
+        w.peel = w.watch == i
+        h7.scene.frame(mut w, word(t, i).to_i32())
+        spent += std.perf.now_ns() - t0
+        let o = w.u(w.timeline.to_u64(), 0x18).to_u64()
+        let n = (w.u(o, 0x20) / 4 * w.u(o, 0x1c)).to_u64()
+        push32(mut b, std.slice.to_vec(w.px32[w.u(o, 0x24).to_u64()][0..n]))
+    }
+    let y = std.bytes.Bytes.new()
+    push32(mut y, w.log)
+    std.sys.Fs.write("$dir/layers.bin", std.bytes.Bytes.into_vec(move y))?
+    let z = std.bytes.Bytes.new()
+    for k in w.zoom { for q in k { z.push_u32_le(q.to_u32()) } }
+    std.sys.Fs.write("$dir/zoom.bin", std.bytes.Bytes.into_vec(move z))?
+    std.sys.Stdio.eprintln("drew ${t.len() / 4} frames in ${spent / 1000000} ms")
+    let names: [str; 9] = ["3D", "of which setup", "of which particles", "sprites", "blur", "text", "colour rays", "light rays", "fades and light"]
+    for i in 0..9 { std.sys.Stdio.eprintln("  ${names[i]} ${w.cost[i] / 1000000} ms") }
+    std.sys.Fs.write("$dir/frames.bin", std.bytes.Bytes.into_vec(move b))?
+}
+
+/// `h7 music DIR SECONDS 0 DATA`: writes the music as raw 16-bit stereo.
+fn music(data: Vec<u8>, dir: str, seconds: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = h7.song.open(data)
+    let b = std.bytes.Bytes.new()
+    let buf: Vec<i16> = Vec.filled<i16>(8192, 0)
+    for _i in 0..seconds * 44100 / 4096 {
+        p.mix(mut buf)
+        for x in buf { b.push_u16_le(x.to_u16()) }
+    }
+    std.sys.Fs.write("$dir/music.raw", std.bytes.Bytes.into_vec(move b))?
+}
+
+fn word(b: [u8], i: u64) -> u32 {
+    b[i * 4].to_u32() | (b[i * 4 + 1].to_u32() << 8) | (b[i * 4 + 2].to_u32() << 16) | (b[i * 4 + 3].to_u32() << 24)
+}
+
+/// `h7 rays DIR W H DATA`: DIR/rays.bin holds object words, then rays. Writes what each ray hits.
+fn rays(mut w: h7.world.World, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.sys.Fs.read("$dir/rays.bin")?
+    let n = b.len() / 4 / 135
+    let out = std.bytes.Bytes.new()
+    for i in 0..n {
+        let at = i * 135
+        let o = word(b, at).to_u64()
+        for k in 0u64..128 { w.setu(o, k * 4, word(b, at + 1 + k)) }
+        let s = h7.solid.of(w, o)
+        let r = h7.solid.Ray {}
+        for k in 0u64..3 {
+            r.o[k] = h7.num.f(word(b, at + 129 + k))
+            r.d[k] = h7.num.f(word(b, at + 132 + k))
+        }
+        let q = r
+        let c = h7.solid.first(s, h7.solid.prepare(s, r.o), mut r)
+        push32(mut out, [if c { 1 } else { 0 }, r.t.to_bits(), r.fogs.to_u32(), r.fog[0].near.to_u32(), r.fog[0].far.to_u32()])
+        let e = h7.solid.any(s, mut q)
+        push32(mut out, [if e { 1 } else { 0 }, q.t.to_bits(), q.fogs.to_u32(), q.fog[0].near.to_u32(), q.fog[0].far.to_u32()])
+    }
+    std.sys.Fs.write("$dir/hits.bin", std.bytes.Bytes.into_vec(move out))?
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, std.tasks.PoolTasks, h7.play.Host } {
+        let a = std.os.args()
+        if a.len() >= 2 && a[0] == "play" {
+            h7.play.run(h7.data.read(a[1])?, if a.len() > 2 { a[2] } else { "" })
+            return
+        }
+        if a.len() < 5 {
+            std.sys.Stdio.eprintln("use: h7 play DATA [LETTERS], or h7 load|anim|rays|verts|solo|frames DIR WIDTH HEIGHT DATA")
+            return
+        }
+        let sw = std.num.parse_u64(a[2])?
+        let sh = std.num.parse_u64(a[3])?
+        if a[0] == "music" {
+            music(h7.data.read(a[4])?, a[1], sw)?
+            return
+        }
+        let w = h7.world.World.new(h7.data.read(a[4])?, sw, sh)
+        if a.len() > 5 { w.watch = std.num.parse_u64(a[5])? }
+        w.hq = a[0] == "sharp"
+        w.paint = a[0] == "frames" || w.hq
+        h7.load.run(mut w)
+        if w.hq { h7.sharp.outlines(mut w) }
+        if a[0] == "anim" {
+            anim(mut w, a[1])?
+            return
+        }
+        if a[0] == "verts" {
+            verts(mut w, a[1])?
+            return
+        }
+        if w.paint {
+            frames(mut w, a[1])?
+            return
+        }
+        if a[0] == "solo" {
+            solo(mut w, a[1])?
+            return
+        }
+        if a[0] == "rays" {
+            rays(mut w, a[1])?
+            return
+        }
+        dump(w, a[1])?
+        if w.seen.len() != 0 {
+            let b = std.bytes.Bytes.new()
+            for p in w.seen { push32(mut b, p) }
+            std.sys.Fs.write("${a[1]}/steps.bin", std.bytes.Bytes.into_vec(move b))?
+        }
+    }
+}

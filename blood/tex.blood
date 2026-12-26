@@ -1,0 +1,456 @@
+/// The texture generator: 23 small operations on 256x256 RGB images, driven by a byte recipe.
+/// `buf[0]` is scratch. Every operation draws there, then blends into its target buffer.
+namespace h7.tex
+
+const N: u64 = 65536
+
+pub struct Lab { bufs: Vec<Vec<u32>>, seed: u32, mask: u32, mode: u32 }
+
+/// Random numbers for textures. `rcr` brings the overflow flag of the multiply into bit 29.
+@overflow(wrap)
+fn Lab.rand(mut l: Lab) -> u32 {
+    let a = l.seed.to_i32().to_i64() * 0xfacedeadu32.to_i32().to_i64()
+    let x = a.to_u32()
+    let carry: u32 = if a == x.to_i32().to_i64() { 0 } else { 1 }
+    let r = (x >> 3) | (carry << 29) | (x << 30)
+    r = (r & 0xffff0000) | ((r & 0xff) << 8) | ((r >> 8) & 0xff)
+    r += 1
+    l.seed = r
+    r
+}
+
+@inline fn ch(p: u32, i: u32) -> i32 { ((p >> (i * 8)) & 255).to_i32() }
+@inline fn rgb(a: i32, b: i32, c: i32) -> u32 {
+    h7.num.satu8(a).to_u32() | (h7.num.satu8(b).to_u32() << 8) | (h7.num.satu8(c).to_u32() << 16)
+}
+@inline fn gray(v: u32) -> u32 { (v & 255) * 0x10101 }
+@inline fn at(x: u64, y: u64) -> u64 { ((y & 255) << 8) | (x & 255) }
+
+/// Bilinear sample. `step` is the distance to the next grid point.
+fn sample(t: [u32], x: u64, y: u64, step: u64, fx: i32, fy: i32) -> u32 {
+    let p0 = t[at(x, y)]
+    let p1 = t[at(x + step, y)]
+    let p2 = t[at(x, y + step)]
+    let p3 = t[at(x + step, y + step)]
+    let o: [i32; 3] = [0; 3]
+    for i in 0u32..3 {
+        let a = ch(p0, i) << 4
+        let c = ch(p2, i) << 4
+        a += ((((ch(p1, i) << 4) - a) * fx) >> 16) << 4
+        c += ((((ch(p3, i) << 4) - c) * fx) >> 16) << 4
+        o[i.to_u64()] = (a >> 4) + (((c - a) * fy) >> 16)
+    }
+    rgb(o[0], o[1], o[2])
+}
+
+fn overlay(a: u32, b: u32) -> u32 {
+    let o: [i32; 3] = [0; 3]
+    for i in 0u32..3 {
+        let x = ch(a, i) * 2
+        let m = (x >> 8) * 255
+        o[i.to_u64()] = ((((x & 255) ^ m) * (ch(b, i) ^ m)) >> 8) ^ m
+    }
+    rgb(o[0], o[1], o[2])
+}
+
+fn mix(mode: u32, a: u32, b: u32) -> u32 {
+    if mode == 0 { return a }
+    if mode == 7 { return overlay(a, b) }
+    let o: [i32; 3] = [0; 3]
+    for i in 0u32..3 {
+        let x = ch(a, i)
+        let y = ch(b, i)
+        o[i.to_u64()] = match mode {
+            1 => x + y,
+            2 => y - x,
+            3 => (x - y).abs(),
+            4 => ((255 - x) * y) >> 8,
+            5 => 255 - (((255 - x) * (255 - y)) >> 8),
+            _ => (x * y) >> 8,
+        }
+    }
+    rgb(o[0], o[1], o[2])
+}
+
+fn Lab.blend(mut l: Lab, dst: u64) {
+    let d = std.mem.take(mut l.bufs[dst])
+    let mask = l.mask
+    let mode = l.mode
+    if dst == 0 {
+        for i in 0..N { d[i] = (mix(mode, d[i], d[i]) & mask) | (d[i] & (mask ^ 0xffffff)) }
+    } else {
+        let s: [u32] = l.bufs[0]
+        for i in 0..N { d[i] = (mix(mode, s[i], d[i]) & mask) | (d[i] & (mask ^ 0xffffff)) }
+    }
+    l.bufs[dst] = move d
+}
+
+@inline fn sin64(x: f32) -> f64 { (x.to_f64() * 3.14159265358979323846).to_f32().to_f64().sin() }
+
+/// Red, green, blue to hue, saturation, value.
+fn to_hsv(p: u32) -> [i32; 3] {
+    let a = ch(p, 0)
+    let b = ch(p, 1)
+    let c = ch(p, 2)
+    let lo = std.num.min(std.num.min(a, b), c)
+    let hi = std.num.max(std.num.max(a, b), c)
+    let d = hi - lo
+    if hi == 0 || d == 0 { return [0, 0, hi] }
+    let h: i32 = if hi == a { b - c } else if hi == b { c - a } else { a - b }
+    let base: i32 = if hi == a { 0 } else if hi == b { 0x200 } else { 0x400 }
+    h = h7.num.s16(h * 255 / d + base) * 0x2aaa
+    [(h >> 16) & 255, d * 255 / hi, hi]
+}
+
+fn from_hsv(h: i32, s: i32, v: i32) -> u32 {
+    let t = h.to_u64() * 0x6060606
+    let sector = t >> 32
+    let f = ((t & 0xffffffff) >> 24).to_i32()
+    let p = ((255 - s) * v) >> 8
+    let q = ((255 - ((s * f) >> 8)) * v) >> 8
+    let r = ((255 - ((s * (255 - f)) >> 8)) * v) >> 8
+    match sector {
+        0 => rgb(v, r, p),
+        1 => rgb(q, v, p),
+        2 => rgb(p, v, r),
+        3 => rgb(p, q, v),
+        4 => rgb(r, p, v),
+        _ => rgb(v, p, q),
+    }
+}
+
+/// Runs a recipe from the script and gives the finished image, 0xRRGGBB.
+@overflow(wrap)
+pub fn build(mut w: h7.world.World, o: u64) -> Vec<u32> {
+    let l = Lab { bufs: [], seed: 0, mask: 0xffffff, mode: 0 }
+    for _i in 0..5 { l.bufs.push(Vec.filled<u32>(N, 0)) }
+    let masks: [u32; 8] = [0, 0xff, 0xff00, 0xffff, 0xff0000, 0xff00ff, 0xffff00, 0xffffff]
+    let out: Vec<u32> = Vec.filled<u32>(N, 0)
+    while true {
+        if w.watch == o { for i in 0..5 { w.seen.push(l.bufs[i].clone()) } }
+        let op = w.byte()
+        if op <= 4 {
+            let s: [u32] = l.bufs[op.to_u64()]
+            for i in 0..N { out[i] = ((s[i] & 255) << 16) | (s[i] & 0xff00) | ((s[i] >> 16) & 255) }
+            break
+        }
+        let dst = w.byte().to_u64()
+        let bl = w.byte()
+        l.mask = masks[(bl & 7).to_u64()]
+        l.mode = bl >> 4
+        let o = std.mem.take(mut l.bufs[0])
+        if op == 0x10 {
+            let v = gray(w.byte())
+            for i in 0..N { o[i] = v }
+        } else if op == 0x11 {
+            l.seed = w.dword()
+            let amp = w.dword().to_i32()
+            plasma(mut l, mut o, amp)
+        } else if op == 0x12 {
+            l.seed = w.dword()
+            let sh = w.byte()
+            noise(mut l, mut o, 1u64 << sh.to_u64(), 0x1000 >> sh)
+        } else if op == 0x13 {
+            let a = w.byte().to_f32() * 2.0
+            let b = w.byte().to_f32() * 0.0078125
+            let c = w.byte().to_f32() * 2.0
+            let d = w.byte().to_f32() * 0.0078125
+            for y in 0..256 {
+                let sy = sin64((y.to_f32() * 0.00390625) * c + d)
+                for x in 0..256 {
+                    let sx = sin64((x.to_f32() * 0.00390625) * a + b)
+                    let v = h7.num.fist((sx * sy).to_f32() * 255.0)
+                    o[at(x, y)] = gray(((v + 256) >> 1).to_u32())
+                }
+            }
+        } else if op == 0x14 {
+            l.seed = w.dword()
+            let n = w.byte()
+            let k = w.byte().to_i32()
+            for i in 0..N { o[i] = 0xffffff }
+            for _j in 0..n.to_u64() {
+                let r = l.rand()
+                let cx = r & 255
+                let cy = (r >> 8) & 255
+                for i in 0..N {
+                    let dx = (i.to_u32() - cx).to_i8().to_f32()
+                    let dy = ((i >> 8).to_u32() - cy).to_i8().to_f32()
+                    let v = h7.num.fist((dx * dx + dy * dy).sqrt()) * k
+                    if v >= 0xfff { v = 0xfff }
+                    let e = (o[i] & 255).to_i32() - (255 - (v >> 4))
+                    o[i] = gray(std.num.max(e, 0).to_u32())
+                }
+            }
+        } else if op == 0x15 {
+            let r = w.byte().to_f32()
+            let k = h7.num.f(0x3fc90fdb) / r
+            let r2 = r * r
+            for i in 0..N {
+                let x = (i & 255).to_f32() - 128.0
+                let y = (i >> 8).to_f32() - 128.0
+                let d = x * x + y * y
+                o[i] = 0
+                if d < r2 {
+                    let v = ((r - d.sqrt()) * k).to_f64().sin()
+                    o[i] = (h7.num.fist((v * 255.0).to_f32()) * 0x10101).to_u32()
+                }
+            }
+        } else if op == 0x20 {
+            let s = w.byte().to_u64()
+            let ox = w.byte().to_u64()
+            let oy = w.byte().to_u64()
+            for i in 0..N { o[at((i & 255) + ox, (i >> 8) + oy)] = if s == 0 { o[i] } else { l.bufs[s][i] } }
+        } else if op == 0x21 {
+            let s = w.byte().to_u64()
+            let a = w.byte().to_f32() * 2.0
+            let b = w.byte().to_f32() * 0.0078125
+            let c = w.byte().to_f32()
+            let d = w.byte().to_f32() * 2.0
+            let e = w.byte().to_f32() * 0.0078125
+            let g = w.byte().to_f32()
+            let t: [u32] = l.bufs[s]
+            for y in 0..256 {
+                let u = (sin64((y.to_f32() * 0.00390625) * a + b) * c.to_f64()).to_f32()
+                let sx = h7.num.fist(u * 4096.0)
+                for x in 0..256 {
+                    let v = (sin64((x.to_f32() * 0.00390625) * d + e) * g.to_f64()).to_f32()
+                    let sy = h7.num.fist(v * 4096.0)
+                    let px = x + ((sx.to_u32() >> 12) & 255).to_u64()
+                    let py = y + ((sy.to_u32() >> 12) & 255).to_u64()
+                    o[at(x, y)] = sample(t, px, py, 1, sx & 0xfff, sy & 0xfff)
+                }
+            }
+        } else if op == 0x24 {
+            let s = w.byte().to_u64()
+            let m = w.byte().to_u64()
+            let c = w.byte()
+            let ky = w.byte()
+            let kx = w.byte()
+            let t: [u32] = l.bufs[s]
+            let map: [u32] = l.bufs[m]
+            for i in 0..N {
+                let v = (map[i] >> (c * 8)) & 255
+                let dx = v * ky
+                let dy = v * kx
+                let px = (i & 255) + (dx >> 8).to_u64()
+                let py = (i >> 8) + (dy >> 8).to_u64()
+                o[i] = sample(t, px, py, 1, ((dx << 4) & 0xfff).to_i32(), ((dy << 4) & 0xfff).to_i32())
+            }
+        } else if op == 0x31 {
+            let s = w.byte().to_u64()
+            let v = gray(w.byte())
+            let t: [u32] = l.bufs[s]
+            for i in 0..N { o[i] = overlay(v, t[i]) }
+        } else if op == 0x32 {
+            let s = w.byte().to_u64()
+            let k = w.byte().to_i32()
+            let t: [u32] = l.bufs[s]
+            for i in 0..N {
+                let q: [i32; 3] = [0; 3]
+                for j in 0u32..3 { q[j.to_u64()] = (h7.num.s16((ch(t[i], j) - 128) * k) >> 7) + 128 }
+                o[i] = rgb(q[0], q[1], q[2])
+            }
+        } else if op == 0x33 {
+            let s = w.byte().to_u64()
+            let c = w.byte()
+            let v = gray(w.byte())
+            let t: [u32] = l.bufs[s]
+            for i in 0..N { o[i] = overlay(v, gray(t[i] >> (c * 8))) }
+        } else if op == 0x35 {
+            let s = w.byte().to_u64()
+            let c = w.byte()
+            let c0 = w.dword()
+            let c1 = w.dword()
+            let t: [u32] = l.bufs[s]
+            gradient(t, mut o, c * 8, c0, c1)
+        } else if op == 0x36 {
+            let s = w.byte().to_u64()
+            let k = h7.num.s16((w.byte() << 7).to_i32())
+            let t: [u32] = l.bufs[s]
+            for y in 0..256 {
+                for x in 0..256 {
+                    let q: [u32; 3] = [0; 3]
+                    for j in 0u32..3 {
+                        let v = ch(t[at(x + 1, y - 1)], j) + ch(t[at(x + 1, y)], j) + ch(t[at(x + 1, y + 1)], j)
+                        v = v - ch(t[at(x - 1, y + 1)], j) - ch(t[at(x - 1, y)], j) - ch(t[at(x - 1, y - 1)], j)
+                        q[j.to_u64()] = h7.num.sats8(((v << 3) * k) >> 16).to_u32() & 255
+                    }
+                    // The bias is added to pairs of bytes, so the low byte carries into the next one.
+                    let lo = ((q[0] | (q[1] << 8)) + 0x8080) & 0xffff
+                    o[at(x, y)] = lo | (((q[2] + 0x80) & 255) << 16)
+                }
+            }
+        } else if op == 0x37 {
+            let s = w.byte().to_u64()
+            let hue = w.byte().to_i32()
+            let sat = w.byte().to_i32()
+            let t: [u32] = l.bufs[s]
+            for i in 0..N {
+                let v = to_hsv(t[i])
+                o[i] = from_hsv((v[0] + hue) & 255, ((v[1] * sat) >> 8) & 255, v[2])
+            }
+        } else if op == 0x40 {
+            let s = w.byte().to_u64()
+            let k = w.byte().to_i32()
+            let m = 0x10000 / (k + 56)
+            let t: [u32] = l.bufs[s]
+            for y in 0..256 {
+                for x in 0..256 {
+                    let q: [i32; 3] = [0; 3]
+                    for j in 0u32..3 {
+                        let v = ch(t[at(x + 1, y)], j) + ch(t[at(x + 1, y + 1)], j) + ch(t[at(x, y + 1)], j)
+                        v += ch(t[at(x - 1, y + 1)], j) + ch(t[at(x - 1, y)], j) + ch(t[at(x - 1, y - 1)], j)
+                        v += ch(t[at(x, y - 1)], j) + ch(t[at(x + 1, y - 1)], j)
+                        q[j.to_u64()] = (h7.num.s16(ch(t[at(x, y)], j) * k + v * 7) * m) >> 16
+                    }
+                    o[at(x, y)] = rgb(q[0], q[1], q[2])
+                }
+            }
+        } else if op == 0x41 {
+            let s = w.byte().to_u64()
+            let m = w.byte().to_u64()
+            let c = w.byte()
+            let k = w.byte()
+            let t: [u32] = l.bufs[s]
+            let map: [u32] = l.bufs[m]
+            for i in 0..N {
+                let n = (((map[i] >> (c * 8)) & 255) * k) >> 9
+                o[i] = t[i]
+                if n != 0 {
+                    let q: [i32; 3] = [ch(t[i], 0), ch(t[i], 1), ch(t[i], 2)]
+                    for z in 1..n.to_u64() + 1 {
+                        let p = t[at(i, (i >> 8) - z)]
+                        for j in 0u32..3 { q[j.to_u64()] += ch(p, j) }
+                    }
+                    let d = 0xffff / (n.to_i32() + 1)
+                    o[i] = rgb((h7.num.s16(q[0]) * d) >> 16, (h7.num.s16(q[1]) * d) >> 16, (h7.num.s16(q[2]) * d) >> 16)
+                }
+            }
+        } else if op == 0x50 {
+            let s1 = w.byte().to_u64()
+            let s2 = w.byte().to_u64()
+            let a = w.byte().to_i32()
+            let b = w.byte().to_i32()
+            for i in 0..N {
+                let p = l.bufs[s1][i]
+                let r = l.bufs[s2][i]
+                let q: [i32; 3] = [0; 3]
+                for j in 0u32..3 { q[j.to_u64()] = ((ch(p, j) * a) >> 8) + ((ch(r, j) * b) >> 8) }
+                o[i] = rgb(q[0], q[1], q[2])
+            }
+        } else if op == 0x51 {
+            let s1 = w.byte().to_u64()
+            let s2 = w.byte().to_u64()
+            let m = w.byte().to_u64()
+            let c = w.byte()
+            for i in 0..N {
+                let p = l.bufs[s1][i]
+                let r = l.bufs[s2][i]
+                let a = ((l.bufs[m][i] >> (c * 8)) & 255).to_i32()
+                let q: [i32; 3] = [0; 3]
+                for j in 0u32..3 { q[j.to_u64()] = ((ch(p, j) * (255 - a)) >> 8) + ((ch(r, j) * a) >> 8) }
+                o[i] = rgb(q[0], q[1], q[2])
+            }
+        }
+        l.bufs[0] = move o
+        l.blend(dst)
+    }
+    out
+}
+
+/// Diamond-square plasma that wraps at the edges.
+@overflow(wrap)
+fn plasma(mut l: Lab, mut o: [u32], start: i32) {
+    let amp = start
+    let r0 = l.rand()
+    o[0] = gray(r0)
+    let half: u64 = 128
+    while half != 0 {
+        let step = half * 2
+        for y_ in 0..256 / step {
+            let y = y_ * step
+            for x_ in 0..256 / step {
+                let x = x_ * step
+                let s = (o[at(x, y)] & 255) + (o[at(x + step, y)] & 255)
+                s += (o[at(x + step, y + step)] & 255) + (o[at(x, y + step)] & 255)
+                let r = l.rand() * 3
+                o[at(x + half, y + half)] = jitter(s, r, amp)
+            }
+        }
+        for y_ in 0..256 / step {
+            let y = y_ * step
+            for x_ in 0..256 / step {
+                let x = x_ * step
+                let s = (o[at(x, y)] & 255) + (o[at(x, y + step)] & 255)
+                s += (o[at(x + half, y + half)] & 255) + (o[at(x - half, y + half)] & 255)
+                let r = l.rand() * 2
+                o[at(x, y + half)] = jitter(s, r, amp)
+                s = (o[at(x, y)] & 255) + (o[at(x + step, y)] & 255)
+                s += (o[at(x + half, y + half)] & 255) + (o[at(x + half, y - half)] & 255)
+                r = l.rand() * 2
+                o[at(x + half, y)] = jitter(s, r, amp)
+            }
+        }
+        amp = amp >> 1
+        half = half >> 1
+    }
+}
+
+@overflow(wrap)
+fn jitter(sum: u32, r: u32, amp: i32) -> u32 {
+    let d = ((r.to_i32() >> 16) * amp) >> 17
+    let v = (sum.to_i32() + d) >> 2
+    gray(std.num.clamp(v, 0, 255).to_u32())
+}
+
+/// Smooth noise: random values on a grid, filled in with bilinear samples.
+@overflow(wrap)
+fn noise(mut l: Lab, mut o: [u32], step: u64, frac: u32) {
+    for y_ in 0..256 / step {
+        let y = y_ * step
+        for x_ in 0..256 / step {
+            let x = x_ * step
+            let r = l.rand()
+            o[at(x, y)] = (o[at(x, y)] & 0xffff00) | (r & 255)
+        }
+    }
+    let i: u64 = 0
+    for y_ in 0..256 / step {
+        let y = y_ * step
+        for v in 0..step {
+            for x_ in 0..256 / step {
+                let x = x_ * step
+                for u in 0..step {
+                    let p = sample(o, x, y, step, (u.to_u32() * frac).to_i32(), (v.to_u32() * frac).to_i32())
+                    o[i] = gray(p)
+                    i += 1
+                }
+            }
+        }
+    }
+}
+
+/// Stretches the image to its full range, then maps one channel onto a two-colour gradient.
+@overflow(wrap)
+fn gradient(t: [u32], mut o: [u32], shift: u32, c0: u32, c1: u32) {
+    let hi: [i32; 3] = [0; 3]
+    let lo: [i32; 3] = [0x7fff; 3]
+    for i in 0..N {
+        for j in 0u32..3 {
+            // A value equal to the maximum resets it to 0. The original does this, and it changes the colours.
+            let v = ch(t[i], j)
+            let h = hi[j.to_u64()]
+            hi[j.to_u64()] = if v > h { v } else if h > v { h } else { 0 }
+            lo[j.to_u64()] = std.num.min(lo[j.to_u64()], ch(t[i], j))
+        }
+    }
+    let k: [i32; 3] = [0; 3]
+    for j in 0..3 { k[j] = if hi[j] == lo[j] { 0x7fff } else { 0x7fff / (hi[j] - lo[j]) } }
+    let c = (shift / 8).to_u64()
+    for i in 0..N {
+        let v = h7.num.satu8((((ch(t[i], c.to_u32()) - lo[c]) * k[c]) & 0xffff) >> 7) << 4
+        let q: [i32; 3] = [0; 3]
+        for j in 0u32..3 { q[j.to_u64()] = ch(c0, j) + ((v * ((ch(c1, j) - ch(c0, j)) << 4)) >> 16) }
+        o[i] = rgb(q[0], q[1], q[2])
+    }
+}

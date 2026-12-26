@@ -1,0 +1,206 @@
+/// Blitters for 8-bit sprites. They draw into an 8-bit light layer that is coloured later.
+/// Rectangles are `[centre x, centre y, half width, half height]` in 16.16 fixed point.
+namespace h7.sprite
+
+@derive(Copy)
+pub struct Src { image: u64, off: u64, w: i32, h: i32, row: u64 }
+
+@derive(Copy)
+pub struct Target { width: u32, height: u32, row: u64 }
+
+pub fn of(w: h7.world.World, o: u64) -> Src {
+    Src {
+        image: w.u(o, 0x28).to_u64(), off: w.off8[o].to_u64()
+        w: w.i(o, 0x18), h: w.i(o, 0x1c), row: (w.u(o, 0x20) / 4).to_u64()
+    }
+}
+
+@inline @overflow(wrap) fn dup(b: u8) -> i32 { (b.to_u32() * 0x101).to_i16().to_i32() }
+@inline @overflow(wrap) fn mul16(a: i32, b: i32) -> i32 { ((a.to_i64() * b.to_i64()) >> 16).to_i32() }
+
+/// One axis of a clipped rectangle: first pixel, count, and the source position of the first pixel.
+@derive(Copy)
+struct Span { first: i32, count: i32, start: i32, step: i32 }
+
+@overflow(wrap)
+fn span(size: i32, centre: i32, half: i32, limit: u32) -> Span {
+    let step = ((size.to_i64() << 27) / half.to_i64()).to_i32()
+    let a = centre - half
+    let lead: i32 = 0xffff
+    if a < 0 {
+        lead -= a
+        a = 0
+    }
+    let first = (a + 0xffff) >> 16
+    lead -= (a - 1) & 0xffff
+    let start = mul16(lead, step)
+    let b = std.num.min(centre + half, (limit << 16).to_i32())
+    Span { first, count: ((b + 0xffff) >> 16) - first, start, step }
+}
+
+/// Mode 2: bilinear, added to what is there.
+@overflow(wrap)
+pub fn smooth(s: [u8], src: Src, mut d: [u8], t: Target, r: [i32; 4], color: [i32; 4]) {
+    if r[2] <= 0x8000 || r[3] <= 0x8000 { return }
+    let ys = span(src.h, r[1], r[3], t.height)
+    let xs = span(src.w, r[0], r[2], t.width)
+    if ys.count <= 0 || xs.count <= 0 { return }
+    let alpha = h7.num.s16(color[3] << 2)
+    let v = ys.start
+    for y in 0..ys.count.to_u64() {
+        let row = src.off.to_i64() + (v >> 12).to_i64() * src.row.to_i64()
+        let fv = (v & 0xfff) << 3
+        let u = xs.start
+        let o = (ys.first.to_u64() + y) * t.row + xs.first.to_u64()
+        for x in 0..xs.count.to_u64() {
+            let at = (row + (u >> 12).to_i64()).to_u64()
+            let fu = (u & 0xfff) << 3
+            let a = mulp(s[at], 0x7fff - fu, 0x7fff - fv, alpha) + mulp(s[at + 1], fu, 0x7fff - fv, alpha)
+            let b = mulp(s[at + src.row], 0x7fff - fu, fv, alpha) + mulp(s[at + src.row + 1], fu, fv, alpha)
+            let sum = (a + b) + (d[o + x].to_i8().to_i32() << 16)
+            d[o + x] = h7.num.sats8(h7.num.sat16(sum >> 16)).to_u8()
+            u += xs.step
+        }
+        v += ys.step
+    }
+}
+
+@inline @overflow(wrap)
+fn mulp(b: u8, fu: i32, fv: i32, alpha: i32) -> i32 { ((dup(b) * ((fu * fv) >> 16)) >> 16) * alpha }
+
+/// Mode 0: nearest pixel, added to what is there.
+@overflow(wrap)
+pub fn nearest(s: [u8], src: Src, mut d: [u8], t: Target, r: [i32; 4], color: [i32; 4]) {
+    if r[2] <= 0x8000 || r[3] <= 0x8000 { return }
+    let ys = span(src.h, r[1], r[3], t.height)
+    let xs = span(src.w, r[0], r[2], t.width)
+    if ys.count <= 0 || xs.count <= 0 { return }
+    let alpha = h7.num.s16(color[3] << 7)
+    let v = ys.start
+    // The last one to three pixels of a row keep a stale low byte from the register before them.
+    let stale = xs.first & 255
+    for y in 0..ys.count.to_u64() {
+        let row = src.off.to_i64() + (v >> 12).to_i64() * src.row.to_i64()
+        let u = xs.start
+        let o = (ys.first.to_u64() + y) * t.row + xs.first.to_u64()
+        let n = xs.count.to_u64()
+        // A row that ends on a whole group of 4 still leaves that group to the end-of-row code.
+        let whole = if n >= 8 && (n & 3) == 0 { n - 4 } else { n / 4 * 4 }
+        for x in 0..whole {
+            let p = s[(row + (u >> 12).to_i64()).to_u64()]
+            if (x & 3) == 0 { stale = p.to_i32() }
+            let a = ((dup(p) * alpha) >> 16) >> 7
+            d[o + x] = h7.num.sats8(d[o + x].to_i8().to_i32() + h7.num.sats8(a)).to_u8()
+            u += xs.step
+        }
+        for x in whole..n {
+            let p = s[(row + (u >> 12).to_i64()).to_u64()].to_i32()
+            let a = (h7.num.s16((p << 8) | stale) * alpha) >> 16
+            let b = h7.num.s16((d[o + x].to_i32() << 8) | stale) >> 1
+            let q = h7.num.sats8(h7.num.sat16(a + b) >> 7)
+            d[o + x] = q.to_u8()
+            stale = q & 255
+            u += xs.step
+        }
+        v += ys.step
+    }
+}
+
+/// Mode 1: turned by `angle` and bilinear. The source is 64 pixels wide. Replaces what is there.
+@overflow(wrap)
+pub fn turned(s: [u8], src: Src, mut d: [u8], t: Target, r: [i32; 4], color: [i32; 4], angle: f32) {
+    if r[2] <= 0x8000 || r[3] <= 0x8000 { return }
+    let sn = angle.to_f64().sin()
+    let cs = angle.to_f64().cos()
+    let hx = r[2].to_f64()
+    let hy = r[3].to_f64()
+    let ex = h7.num.fist(((hx * cs.abs()).to_f32()) + ((hy * sn.abs()).to_f32()))
+    let ey = h7.num.fist(((hx * sn.abs()).to_f32()) + ((hy * cs.abs()).to_f32()))
+    let u = src.w << 11
+    let v = src.h << 11
+    let du = ((src.w.to_i64() << 27) / r[2].to_i64()).to_f64()
+    let dv = ((src.h.to_i64() << 27) / r[3].to_i64()).to_f64()
+    let ux = h7.num.fist((du * cs).to_f32())
+    let vx = h7.num.fist((du * sn).to_f32())
+    let uy = h7.num.fist(-((dv * sn).to_f32()))
+    let vy = h7.num.fist((dv * cs).to_f32())
+    let alpha = h7.num.s16(color[3] << 2)
+
+    let y0 = r[1] - ey
+    let lead = 0xffff - ey
+    if y0 < 0 { lead -= y0; y0 = 0 }
+    let iy = (y0 + 0xffff) >> 16
+    lead -= (y0 - 1) & 0xffff
+    u += mul16(lead, uy)
+    v += mul16(lead, vy)
+    let rows = ((std.num.min(r[1] + ey, (t.height << 16).to_i32()) + 0xffff) >> 16) - iy
+    let x0 = r[0] - ex
+    lead = 0xffff - ex
+    if x0 < 0 { lead -= x0; x0 = 0 }
+    let ix = (x0 + 0xffff) >> 16
+    lead -= (x0 - 1) & 0xffff
+    u += mul16(lead, ux)
+    v += mul16(lead, vx)
+    let cols = ((std.num.min(r[0] + ex, (t.width << 16).to_i32()) + 0xffff) >> 16) - ix
+    if rows <= 0 || cols <= 0 { return }
+    for y in 0..rows.to_u64() {
+        let a = u
+        let b = v
+        let o = (iy.to_u64() + y) * t.row + ix.to_u64()
+        for x in 0..cols.to_u64() {
+            if (a & 0xfc0000) == 0 && (b & -1048576) == 0 {
+                let at = src.off + ((b >> 12) * 64 + ((a >> 12) & 63)).to_u64()
+                let fu = (a & 0xfff) << 3
+                let fv = (b & 0xfff) << 3
+                if at + 65 < s.len() {
+                    let p = mulp(s[at], 0x7fff - fu, 0x7fff - fv, alpha) + mulp(s[at + 1], fu, 0x7fff - fv, alpha)
+                    p += mulp(s[at + 64], 0x7fff - fu, fv, alpha) + mulp(s[at + 65], fu, fv, alpha)
+                    d[o + x] = h7.num.sats8(p >> 16).to_u8()
+                }
+            }
+            a += ux
+            b += vx
+        }
+        u += uy
+        v += vy
+    }
+}
+
+/// Mode 3: drawn at its own size, smooth only up and down. Replaces what is there.
+@overflow(wrap)
+pub fn plain(s: [u8], src: Src, mut d: [u8], t: Target, r: [i32; 4], color: [i32; 4]) {
+    let yy = r[1] - (src.h << 15)
+    let xx = r[0] - (src.w << 15)
+    let x = xx >> 16
+    let y = yy >> 16
+    let from = src.off.to_i64()
+    let cols = src.w
+    if x < 0 { cols += x; from -= x.to_i64(); x = 0 }
+    if x + cols > t.width.to_i32() { cols = t.width.to_i32() - x }
+    let rows = src.h
+    if y < 0 { rows += y; from -= y.to_i64() * src.row.to_i64(); y = 0 }
+    if y + rows > t.height.to_i32() { rows = t.height.to_i32() - y }
+    if cols <= 0 || rows <= 0 { return }
+    let alpha = h7.num.s16(color[3] << 7)
+    let fy = (yy & 0xffff) >> 1
+    let k0 = h7.num.sat16(((fy * alpha) >> 16) * 2)
+    let k1 = h7.num.sat16((((fy ^ 0x7fff) * alpha) >> 16) * 2)
+    let n = (cols / 4 * 4).to_u64()
+    for j in 0..rows.to_u64() {
+        let a = from.to_u64() + j * src.row
+        let o = (y.to_u64() + j) * t.row + x.to_u64()
+        for i in 0..n {
+            let p = ((dup(s[a + i]) * k0) >> 16) + ((dup(s[a + src.row + i]) * k1) >> 16)
+            d[o + i] = h7.num.sats8(h7.num.sat16(p) >> 6).to_u8()
+        }
+    }
+}
+
+/// Draws object `o` with the blitter the script picked.
+pub fn draw(w: h7.world.World, o: u64, mode: u32, mut d: [u8], t: Target, r: [i32; 4], color: [i32; 4], angle: f32) {
+    let src = of(w, o)
+    let s: [u8] = w.px8[src.image]
+    if mode == 0 { nearest(s, src, mut d, t, r, color) } else if mode == 1 {
+        turned(s, src, mut d, t, r, color, angle)
+    } else if mode == 2 { smooth(s, src, mut d, t, r, color) } else { plain(s, src, mut d, t, r, color) }
+}
