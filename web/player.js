@@ -57,7 +57,7 @@ export async function play({ canvas, frame = canvas, w, h, volume = 1, workers =
   let muted = false
   const toggle = () => ctx.state === 'running' ? ctx.suspend() : ctx.resume()
   const mute = () => { muted = !muted; gain.gain.value = muted ? 0 : volume; onmute?.(muted) }
-  const full = () => document.fullscreenElement ? document.exitFullscreen() : frame.requestFullscreen?.()
+  const full = () => document.fullscreenElement ? document.exitFullscreen() : frame.requestFullscreen?.().catch(() => {})
   // The picture stops when the tab is hidden, so the music waits too.
   const hide = () => { if (document.hidden) ctx.suspend() }
   const keys = x => {
@@ -136,6 +136,6 @@ export async function play({ canvas, frame = canvas, w, h, volume = 1, workers =
     ctx.close()
     if (document.fullscreenElement) document.exitFullscreen()
   }
-  const s = (stats.done - stats.start) / 1000
+  const s = Math.max(.1, stats.at ?? 0)
   return `${stats.shown} pictures in ${s.toFixed(0)} s, ${(stats.shown / s).toFixed(0)} a second.`
 }

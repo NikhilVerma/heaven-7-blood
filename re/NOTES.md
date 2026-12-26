@@ -77,5 +77,5 @@ The exact path stays as it is. What had to change, and why:
 - Sizes: 232,892 bytes, about 79 KB as Brotli. `OPT=z` gives about 162 KB (65 KB) but runs at half the speed at 640x352.
 - Checks: 166 frames at 320x176 and 83 at 640x352, every pixel the same as the Mac build. 170 s of music, every sample the same.
 - Each worker has its own copy of the demo and draws whole frames in turn. For the frames it skips it still runs the movement (`h7_frame` with paint 0), and `post.settle` lets the dust fall. 4 workers taking turns: 1,621 of 1,621 frames the same as one worker drawing all.
-- Speed on the M3 Pro in Chrome with 9 workers: about 50 frames a second at 1920x1056, 15 at 3840x2112. All drawing is on the processor; WebGL only shows the picture. 4K at full speed in a browser needs the ray tracer moved to WebGPU, which is not started.
+- Speed on the M3 Pro in Chrome with 9 workers: 50 to 60 frames a second at 1920x1056, 15 at 3840x2112. All drawing is on the processor; WebGL only shows the picture. 4K at full speed in a browser needs the ray tracer moved to WebGPU, which is not started.
 - An empty Blood program on the Mac is 69 KB. Its thread pool adds about 118 KB. WebAssembly has no threads, so it drops out there.
